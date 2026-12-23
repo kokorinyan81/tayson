@@ -1,4 +1,7 @@
 google-genai==3.12.0
-edge-tts==7.4.2
 requests==2.34.2
 python-dotenv==1.2.4
+python-telegram-bot>=22,<23
+google-api-python-client>=2.150,<3
+google-auth-oauthlib>=1.2,<2
+tzdata>=2024.1

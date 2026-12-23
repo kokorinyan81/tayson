@@ -1,6 +1,7 @@
 .env
 .venv/
 state.json
+*.sqlite3
 *.log*
 *.mp3
 __pycache__/

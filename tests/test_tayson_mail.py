@@ -1,9 +1,12 @@
+import asyncio
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
-from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
+from unittest.mock import AsyncMock, Mock, patch
 
 import tayson_mail as app
 
@@ -77,11 +80,165 @@ class MailParsingTests(unittest.TestCase):
         self.assertEqual(app._uid_values(("OK", [b"10 11 11 12"]), 11), [12])
 
     def test_parse_gemini_json_and_markdown(self) -> None:
-        expected = {"important": True, "reason": "Нужно ответить сегодня", "voice_summary": "Письмо от коллеги."}
+        expected = {"important": True, "reason": "Нужно ответить сегодня"}
         self.assertEqual(app.parse_gemini_response(json.dumps(expected)), expected)
         self.assertEqual(app.parse_gemini_response("```json\n" + json.dumps(expected) + "\n```"), expected)
         with self.assertRaises(json.JSONDecodeError):
             app.parse_gemini_response("{broken")
+
+    def test_send_telegram_notification_sends_text_only(self) -> None:
+        response = Mock()
+        response.json.return_value = {"ok": True}
+        with patch.object(app.requests, "post", return_value=response) as post:
+            app.send_telegram_notification(make_config(), "Важное письмо")
+
+        post.assert_called_once_with(
+            "https://api.telegram.org/bottest-token/sendMessage",
+            data={"chat_id": "123", "text": "Важное письмо"},
+            timeout=30,
+        )
+
+    def test_calendar_reminders_are_due_on_configured_local_dates(self) -> None:
+        now = datetime(2026, 12, 22, 10, 0, tzinfo=ZoneInfo("Europe/Prague"))
+        events = [
+            {"id": "exam", "summary": "Экзамен", "start": {"date": "2026-12-29"}},
+            {
+                "id": "meeting",
+                "summary": "Встреча",
+                "start": {"dateTime": "2026-12-22T18:00:00+01:00"},
+            },
+            {"id": "later", "start": {"date": "2026-12-30"}},
+            {"id": "past", "start": {"date": "2026-12-21"}},
+        ]
+
+        due = app.due_reminders(events, now, "Europe/Prague")
+
+        self.assertEqual([(event["id"], offset) for event, offset in due], [
+            ("exam", 7),
+            ("meeting", 0),
+        ])
+
+    def test_calendar_reminders_are_persistently_deduplicated(self) -> None:
+        event = {"id": "event-1", "start": {"date": "2026-12-29"}}
+        key = app.reminder_key(event, 7, "Europe/Prague")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reminders.sqlite3"
+            app.init_reminder_store(path)
+            self.assertFalse(app.was_reminder_sent(path, key))
+            app.save_sent_reminder(path, key)
+            app.save_sent_reminder(path, key)
+            self.assertTrue(app.was_reminder_sent(path, key))
+            self.assertNotEqual(
+                key,
+                app.reminder_key(
+                    {"id": "event-1", "start": {"date": "2026-12-30"}},
+                    7,
+                    "Europe/Prague",
+                ),
+            )
+
+    def test_schedule_time_validation_handles_timezone_and_past_dates(self) -> None:
+        zone = ZoneInfo("Europe/Prague")
+        now = datetime(2027, 3, 1, 0, 0, tzinfo=zone)
+        self.assertEqual(
+            app.parse_scheduled_start(
+                "2027-03-29", "09:30", zone.key, now=now
+            ).isoformat(),
+            "2027-03-29T09:30:00+02:00",
+        )
+        with self.assertRaisesRegex(ValueError, "не существует"):
+            app.parse_scheduled_start("2027-03-28", "02:30", zone.key, now=now)
+        with self.assertRaisesRegex(ValueError, "неоднозначно"):
+            app.parse_scheduled_start("2027-10-31", "02:30", zone.key, now=now)
+        with self.assertRaisesRegex(ValueError, "прошло"):
+            app.parse_scheduled_start(
+                "2027-02-28", "09:30", zone.key, now=now
+            )
+        with self.assertRaisesRegex(ValueError, "формате"):
+            app.parse_scheduled_start("20270329", "09:30", zone.key, now=now)
+
+    def test_calendar_event_creation_is_repeatable_with_same_draft_id(self) -> None:
+        config = app.CalendarConfig(
+            client_id="client",
+            client_secret="secret",
+            refresh_token="refresh",
+            calendar_id="primary",
+            timezone_name="Europe/Prague",
+        )
+        client = app.CalendarClient(config)
+        request = Mock()
+        request.execute.return_value = {"id": "event-id"}
+        service = Mock()
+        service.events.return_value.insert.return_value = request
+        client._service = service
+        starts_at = datetime(2027, 1, 1, 9, 0, tzinfo=ZoneInfo("Europe/Prague"))
+
+        first = client.create_event("stable-draft", "Экзамен", "Экзамен", starts_at)
+        second = client.create_event("stable-draft", "Экзамен", "Экзамен", starts_at)
+
+        self.assertEqual(first, second)
+        self.assertEqual(service.events.return_value.insert.call_count, 2)
+        first_body = service.events.return_value.insert.call_args_list[0].kwargs["body"]
+        second_body = service.events.return_value.insert.call_args_list[1].kwargs["body"]
+        self.assertEqual(first_body["id"], second_body["id"])
+        self.assertEqual(first_body["end"]["dateTime"], "2027-01-01T10:00:00+01:00")
+        dst_start = datetime(2027, 3, 28, 1, 30, tzinfo=ZoneInfo("Europe/Prague"))
+        client.create_event("dst-draft", "Встреча", "Встреча", dst_start)
+        dst_body = service.events.return_value.insert.call_args.kwargs["body"]
+        self.assertEqual(dst_body["end"]["dateTime"], "2027-03-28T03:30:00+02:00")
+
+    def test_schedule_confirmation_creates_event_without_waiting_for_poll(self) -> None:
+        zone = ZoneInfo("Europe/Prague")
+        starts_at = datetime.now(zone) + timedelta(days=2)
+        draft = {
+            "draft_id": "draft",
+            "title": "Экзамен",
+            "date": starts_at.date().isoformat(),
+            "time": starts_at.strftime("%H:%M"),
+            "type": "exam",
+        }
+        query = Mock()
+        query.data = "schedule:confirm:yes"
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update = Mock()
+        update.callback_query = query
+        calendar_config = app.CalendarConfig(
+            client_id="client",
+            client_secret="secret",
+            refresh_token="refresh",
+            calendar_id="primary",
+            timezone_name=zone.key,
+        )
+        calendar_client = Mock()
+        calendar_client.create_event.return_value = {"htmlLink": "https://calendar/event"}
+        context = Mock()
+        context.user_data = {"schedule_draft": draft}
+        context.application.bot_data = {
+            "calendar_config": calendar_config,
+            "calendar_client": calendar_client,
+        }
+
+        result = asyncio.run(app.schedule_confirm(update, context))
+
+        self.assertEqual(result, app.ConversationHandler.END)
+        calendar_client.create_event.assert_called_once()
+        query.answer.assert_awaited_once()
+        query.edit_message_text.assert_awaited_once_with(
+            "Событие добавлено: https://calendar/event"
+        )
+        self.assertNotIn("schedule_draft", context.user_data)
+
+    def test_telegram_commands_are_restricted_to_configured_private_chat(self) -> None:
+        update = Mock()
+        update.effective_chat.type = "private"
+        update.effective_chat.id = 123
+        self.assertTrue(app._authorized_private_chat(update, make_config()))
+        update.effective_chat.id = 456
+        self.assertFalse(app._authorized_private_chat(update, make_config()))
+        update.effective_chat.id = 123
+        update.effective_chat.type = "group"
+        self.assertFalse(app._authorized_private_chat(update, make_config()))
 
 
 class CursorAndProcessingTests(unittest.TestCase):
@@ -130,7 +287,6 @@ class CursorAndProcessingTests(unittest.TestCase):
             result = {
                 "important": True,
                 "reason": "Нужно ответить сегодня",
-                "voice_summary": "Письмо от коллеги.",
             }
             with patch.object(app.imaplib, "IMAP4_SSL", return_value=mail), patch.object(
                 app, "create_gemini_client", return_value=object()
