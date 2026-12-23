@@ -6,7 +6,13 @@ import uuid
 from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -35,7 +41,25 @@ from .settings import (
 )
 from .workers import _start_background_workers, _stop_background_workers
 
-SCHEDULE_TITLE, SCHEDULE_DATE, SCHEDULE_TIME, SCHEDULE_TYPE, SCHEDULE_CONFIRM = range(5)
+(
+    SCHEDULE_TITLE,
+    SCHEDULE_DATE,
+    SCHEDULE_TIME,
+    SCHEDULE_TYPE,
+    SCHEDULE_CONFIRM,
+    SCHEDULE_PROMPT,
+) = range(6)
+SCHEDULE_PROMPT_BUTTON = "🧠 По описанию"
+SCHEDULE_MANUAL_BUTTON = "✍️ Вручную"
+
+
+def _schedule_method_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[SCHEDULE_PROMPT_BUTTON, SCHEDULE_MANUAL_BUTTON]],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Выберите способ создания события",
+    )
 
 def _authorized_private_chat(update: Update, config: Config) -> bool:
     chat = update.effective_chat
@@ -59,8 +83,26 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if update.effective_message:
         await update.effective_message.reply_text(
             "Привет! Используй /schedule, чтобы добавить событие в Google Calendar. "
-            "В любой момент ввод можно отменить командой /cancel."
+            "Выбери способ кнопками ниже. В любой момент ввод можно отменить командой /cancel.",
+            reply_markup=_schedule_method_keyboard(),
         )
+
+
+async def schedule_prompt_start(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    if not _authorized_private_chat(update, context.application.bot_data["config"]):
+        return ConversationHandler.END
+    context.user_data.pop("schedule_draft", None)
+    if update.effective_message:
+        await update.effective_message.reply_text(
+            "Опишите событие обычным текстом: что, когда и во сколько. "
+            "Например: «завтра в 14:30 экзамен по линейной алгебре». "
+            "Для отмены отправьте /cancel.",
+            reply_markup=_cancel_keyboard(),
+        )
+    return SCHEDULE_PROMPT
+
 
 async def schedule_start(
     update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -70,85 +112,7 @@ async def schedule_start(
     arguments = getattr(context, "args", []) or []
     event_text = " ".join(arguments).strip()
     if event_text:
-        context.user_data.pop("schedule_draft", None)
-        config: Config = context.application.bot_data["config"]
-        calendar_config: CalendarConfig = context.application.bot_data["calendar_config"]
-        zone = ZoneInfo(calendar_config.timezone_name)
-        now = datetime.now(zone)
-        try:
-            client = context.application.bot_data.get("gemini_client")
-            if client is None:
-                client = create_gemini_client(config)
-                context.application.bot_data["gemini_client"] = client
-            parsed = await asyncio.to_thread(
-                analyze_schedule_text,
-                client,
-                config.gemini_model,
-                event_text,
-                now,
-                calendar_config.timezone_name,
-            )
-        except (json.JSONDecodeError, ValueError) as error:
-            logger.error("Некорректный разбор /schedule от Gemini: %s", _safe_error(error, config))
-            if update.effective_message:
-                await update.effective_message.reply_text(
-                    f"Не удалось корректно разобрать текст: {error}. {schedule_usage_hint()}"
-                )
-            return ConversationHandler.END
-        except Exception as error:
-            logger.error("Не удалось разобрать /schedule через Gemini: %s", _safe_error(error, config))
-            if update.effective_message:
-                await update.effective_message.reply_text(
-                    "Не удалось разобрать событие. Попробуйте ещё раз или введите /schedule без текста."
-                )
-            return ConversationHandler.END
-
-        if parsed["needs_clarification"]:
-            question = parsed["clarification_question"].strip() or "Уточните название, дату и время события."
-            if update.effective_message:
-                await update.effective_message.reply_text(f"{question}\n{schedule_usage_hint()}")
-            return ConversationHandler.END
-
-        try:
-            starts_at = parse_scheduled_start(
-                parsed["date"], parsed["time"], calendar_config.timezone_name, now=now
-            )
-        except ValueError as error:
-            if update.effective_message:
-                await update.effective_message.reply_text(
-                    f"{error} Уточните дату или год и отправьте команду снова. {schedule_usage_hint()}"
-                )
-            return ConversationHandler.END
-
-        event_type = EVENT_TYPE_INPUTS[parsed["event_type"].lower()]
-        draft = {
-            "draft_id": uuid.uuid4().hex,
-            "title": parsed["title"],
-            "date": parsed["date"],
-            "time": parsed["time"],
-            "type": event_type,
-        }
-        assumption_note = parsed["assumption_note"].strip()
-        if assumption_note:
-            draft["assumption_note"] = assumption_note
-        context.user_data["schedule_draft"] = draft
-        text = (
-            f"Создать событие?\nНазвание: {draft['title']}\n"
-            f"Тип: {EVENT_TYPES[event_type]}\n"
-            f"Начало: {starts_at.strftime('%Y-%m-%d %H:%M')} ({zone.key})\n"
-            "Длительность: 1 час"
-        )
-        if assumption_note:
-            text += f"\nДопущение: {assumption_note}"
-        buttons = [[
-            InlineKeyboardButton("Создать", callback_data="schedule:confirm:yes"),
-            InlineKeyboardButton("Отмена", callback_data="schedule:confirm:no"),
-        ]]
-        if update.effective_message:
-            await update.effective_message.reply_text(
-                text, reply_markup=InlineKeyboardMarkup(buttons)
-            )
-        return SCHEDULE_CONFIRM
+        return await _schedule_from_text(update, context, event_text)
 
     context.user_data["schedule_draft"] = {"draft_id": uuid.uuid4().hex}
     if update.effective_message:
@@ -157,6 +121,111 @@ async def schedule_start(
             reply_markup=_cancel_keyboard(),
         )
     return SCHEDULE_TITLE
+
+
+async def schedule_prompt_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> int:
+    if not _authorized_private_chat(update, context.application.bot_data["config"]):
+        return ConversationHandler.END
+    event_text = (
+        update.effective_message.text.strip()
+        if update.effective_message and update.effective_message.text
+        else ""
+    )
+    if not event_text:
+        if update.effective_message:
+            await update.effective_message.reply_text(
+                "Напишите описание события или отправьте /cancel.",
+                reply_markup=_cancel_keyboard(),
+            )
+        return SCHEDULE_PROMPT
+    return await _schedule_from_text(update, context, event_text)
+
+
+async def _schedule_from_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, event_text: str
+) -> int:
+    context.user_data.pop("schedule_draft", None)
+    config: Config = context.application.bot_data["config"]
+    calendar_config: CalendarConfig = context.application.bot_data["calendar_config"]
+    zone = ZoneInfo(calendar_config.timezone_name)
+    now = datetime.now(zone)
+    try:
+        client = context.application.bot_data.get("gemini_client")
+        if client is None:
+            client = create_gemini_client(config)
+            context.application.bot_data["gemini_client"] = client
+        parsed = await asyncio.to_thread(
+            analyze_schedule_text,
+            client,
+            config.gemini_model,
+            event_text,
+            now,
+            calendar_config.timezone_name,
+        )
+    except (json.JSONDecodeError, ValueError) as error:
+        logger.error("Некорректный разбор /schedule от Gemini: %s", _safe_error(error, config))
+        if update.effective_message:
+            await update.effective_message.reply_text(
+                f"Не удалось корректно разобрать текст: {error}. {schedule_usage_hint()}"
+            )
+        return ConversationHandler.END
+    except Exception as error:
+        logger.error("Не удалось разобрать /schedule через Gemini: %s", _safe_error(error, config))
+        if update.effective_message:
+            await update.effective_message.reply_text(
+                "Не удалось разобрать событие. Попробуйте ещё раз или введите /schedule без текста."
+            )
+        return ConversationHandler.END
+
+    if parsed["needs_clarification"]:
+        question = parsed["clarification_question"].strip() or "Уточните название, дату и время события."
+        if update.effective_message:
+            await update.effective_message.reply_text(f"{question}\n{schedule_usage_hint()}")
+        return ConversationHandler.END
+
+    try:
+        starts_at = parse_scheduled_start(
+            parsed["date"], parsed["time"], calendar_config.timezone_name, now=now
+        )
+    except ValueError as error:
+        if update.effective_message:
+            await update.effective_message.reply_text(
+                f"{error} Уточните дату или год и отправьте команду снова. {schedule_usage_hint()}"
+            )
+        return ConversationHandler.END
+
+    event_type = EVENT_TYPE_INPUTS[parsed["event_type"].lower()]
+    draft = {
+        "draft_id": uuid.uuid4().hex,
+        "title": parsed["title"],
+        "date": parsed["date"],
+        "time": parsed["time"],
+        "type": event_type,
+    }
+    assumption_note = parsed["assumption_note"].strip()
+    if assumption_note:
+        draft["assumption_note"] = assumption_note
+    context.user_data["schedule_draft"] = draft
+    text = (
+        f"Создать событие?\nНазвание: {draft['title']}\n"
+        f"Тип: {EVENT_TYPES[event_type]}\n"
+        f"Начало: {starts_at.strftime('%Y-%m-%d %H:%M')} ({zone.key})\n"
+        "Длительность: 1 час"
+    )
+    if assumption_note:
+        text += f"\nДопущение: {assumption_note}"
+    buttons = [[
+        InlineKeyboardButton("Создать", callback_data="schedule:confirm:yes"),
+        InlineKeyboardButton("Отмена", callback_data="schedule:confirm:no"),
+    ]]
+    if update.effective_message:
+        await update.effective_message.reply_text(
+            text, reply_markup=InlineKeyboardMarkup(buttons)
+        )
+    return SCHEDULE_CONFIRM
+
 
 async def schedule_title(
     update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -333,6 +402,20 @@ async def cancel_schedule_callback(
     return ConversationHandler.END
 
 
+async def _post_init(application: Application) -> None:
+    try:
+        await application.bot.set_my_commands([
+            BotCommand("start", "Показать меню"),
+            BotCommand("schedule", "Создать событие"),
+            BotCommand("cancel", "Отменить ввод"),
+        ])
+    except Exception as error:
+        logger.warning(
+            "Не удалось обновить меню команд Telegram: %s", _safe_error(error)
+        )
+    await _start_background_workers(application)
+
+
 def create_telegram_application(config: Config, calendar_config: CalendarConfig) -> Application:
     _poll_interval("EMAIL_POLL_INTERVAL_SECONDS", DEFAULT_EMAIL_POLL_INTERVAL, 60)
     _poll_interval("CALENDAR_POLL_INTERVAL_SECONDS", DEFAULT_CALENDAR_POLL_INTERVAL, 30)
@@ -340,15 +423,27 @@ def create_telegram_application(config: Config, calendar_config: CalendarConfig)
         Application.builder()
         .token(config.telegram_token)
         .concurrent_updates(False)
-        .post_init(_start_background_workers)
+        .post_init(_post_init)
         .post_shutdown(_stop_background_workers)
         .build()
     )
     application.bot_data["config"] = config
     application.bot_data["calendar_config"] = calendar_config
     schedule_conversation = ConversationHandler(
-        entry_points=[CommandHandler("schedule", schedule_start)],
+        entry_points=[
+            CommandHandler("schedule", schedule_start),
+            MessageHandler(
+                filters.Regex(f"^{SCHEDULE_PROMPT_BUTTON}$"), schedule_prompt_start
+            ),
+            MessageHandler(
+                filters.Regex(f"^{SCHEDULE_MANUAL_BUTTON}$"), schedule_start
+            ),
+        ],
         states={
+            SCHEDULE_PROMPT: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, schedule_prompt_text),
+                CallbackQueryHandler(cancel_schedule_callback, pattern=r"^schedule:cancel$"),
+            ],
             SCHEDULE_TYPE: [
                 CallbackQueryHandler(schedule_type, pattern=r"^schedule:type:"),
                 CallbackQueryHandler(cancel_schedule_callback, pattern=r"^schedule:cancel$"),
@@ -377,5 +472,25 @@ def create_telegram_application(config: Config, calendar_config: CalendarConfig)
     )
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(schedule_conversation)
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT & filters.Regex(
+                f"^({SCHEDULE_PROMPT_BUTTON}|{SCHEDULE_MANUAL_BUTTON})$"
+            ),
+            _schedule_method_hint,
+        )
+    )
     application.add_handler(CommandHandler("cancel", cancel_schedule))
     return application
+
+
+async def _schedule_method_hint(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    if not _authorized_private_chat(update, context.application.bot_data["config"]):
+        return
+    if update.effective_message:
+        await update.effective_message.reply_text(
+            "Используйте кнопки в чате или команду /schedule.",
+            reply_markup=_schedule_method_keyboard(),
+        )

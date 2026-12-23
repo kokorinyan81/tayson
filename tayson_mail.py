@@ -30,7 +30,9 @@ from tayson_app.telegram_bot import (
     SCHEDULE_TITLE, SCHEDULE_DATE, SCHEDULE_TIME, SCHEDULE_TYPE, SCHEDULE_CONFIRM,
     _authorized_private_chat, start_command, schedule_start, schedule_title,
     schedule_date, schedule_time, schedule_type, schedule_confirm, cancel_schedule,
-    cancel_schedule_callback, create_telegram_application,
+    cancel_schedule_callback, schedule_prompt_start, schedule_prompt_text,
+    SCHEDULE_PROMPT, SCHEDULE_PROMPT_BUTTON, SCHEDULE_MANUAL_BUTTON,
+    create_telegram_application,
 )
 from tayson_app.workers import (
     email_worker, calendar_reminder_worker, _start_background_workers,

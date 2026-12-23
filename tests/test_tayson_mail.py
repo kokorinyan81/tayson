@@ -532,6 +532,72 @@ class ScheduleTextTests(unittest.TestCase):
         )
         gemini.models.generate_content.assert_not_called()
 
+    def test_schedule_method_buttons_offer_prompt_and_manual_flows(self) -> None:
+        update, context, gemini, _ = self._context([])
+        result = asyncio.run(app.start_command(update, context))
+        self.assertIsNone(result)
+        markup = update.effective_message.reply_text.call_args.kwargs["reply_markup"]
+        self.assertEqual(
+            [[button.text for button in row] for row in markup.keyboard],
+            [[app.SCHEDULE_PROMPT_BUTTON, app.SCHEDULE_MANUAL_BUTTON]],
+        )
+
+        update, context, _, _ = self._context([])
+        context.args = []
+        result = asyncio.run(telegram_bot.schedule_start(update, context))
+        self.assertEqual(result, app.SCHEDULE_TITLE)
+        gemini.models.generate_content.assert_not_called()
+
+    def test_prompt_button_asks_for_text_then_uses_gemini_schedule_parser(self) -> None:
+        now = datetime(2026, 12, 23, 12, 34, tzinfo=ZoneInfo("Europe/Prague"))
+        update, context, gemini, calendar_client = self._context(
+            [], schedule_result()
+        )
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            result = asyncio.run(telegram_bot.schedule_prompt_start(update, context))
+        self.assertEqual(result, app.SCHEDULE_PROMPT)
+        self.assertIn("Опишите событие", update.effective_message.reply_text.call_args.args[0])
+
+        update.effective_message.text = "завтра в 14:30 экзамен по математике"
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            result = asyncio.run(telegram_bot.schedule_prompt_text(update, context))
+        self.assertEqual(result, app.SCHEDULE_CONFIRM)
+        gemini.models.generate_content.assert_called_once()
+        self.assertEqual(
+            gemini.models.generate_content.call_args.kwargs["contents"],
+            "завтра в 14:30 экзамен по математике",
+        )
+        self.assertIn(
+            "Создать событие?",
+            update.effective_message.reply_text.call_args.args[0],
+        )
+        calendar_client.create_event.assert_not_called()
+
+    def test_post_init_registers_schedule_for_telegram_command_suggestions(self) -> None:
+        application = Mock()
+        application.bot.set_my_commands = AsyncMock()
+        with patch.object(
+            telegram_bot, "_start_background_workers", new=AsyncMock()
+        ) as start_workers:
+            asyncio.run(telegram_bot._post_init(application))
+
+        commands = application.bot.set_my_commands.call_args.args[0]
+        self.assertIn("schedule", [command.command for command in commands])
+        self.assertIn("cancel", [command.command for command in commands])
+        application.bot.set_my_commands.assert_awaited_once()
+        start_workers.assert_awaited_once_with(application)
+
+    def test_command_menu_error_does_not_prevent_background_startup(self) -> None:
+        application = Mock()
+        application.bot.set_my_commands = AsyncMock(
+            side_effect=RuntimeError("Telegram API unavailable")
+        )
+        with patch.object(
+            telegram_bot, "_start_background_workers", new=AsyncMock()
+        ) as start_workers:
+            asyncio.run(telegram_bot._post_init(application))
+        start_workers.assert_awaited_once_with(application)
+
     def test_schedule_response_python_validation_trims_title_and_rejects_bad_fields(self) -> None:
         long_title = "Название" * 40
         parsed = app.parse_schedule_response(
