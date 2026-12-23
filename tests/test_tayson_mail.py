@@ -1,14 +1,23 @@
 import asyncio
 import json
+import os
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from unittest.mock import AsyncMock, Mock, patch
 
 import tayson_mail as app
+import tayson_app.mail as mail_service
+import tayson_app.runtime as runtime
+import tayson_app.scheduling as scheduling
+import tayson_app.telegram_bot as telegram_bot
+import tayson_app.workers as workers
+from email.parser import BytesParser
+from email.policy import default
+from telegram.ext import ConversationHandler
 
 
 def make_config() -> app.Config:
@@ -28,6 +37,31 @@ def mail_message(subject: str = "Hello", body: str = "Body") -> bytes:
     message["Subject"] = subject
     message.set_content(body)
     return message.as_bytes()
+
+
+def schedule_result(**overrides: object) -> dict[str, object]:
+    result: dict[str, object] = {
+        "title": "Экзамен по линейной алгебре",
+        "date": "2026-12-24",
+        "time": "14:30",
+        "event_type": "экзамен",
+        "needs_clarification": False,
+        "clarification_question": "",
+        "assumption_note": "",
+    }
+    result.update(overrides)
+    return result
+
+
+def frozen_clock(instant: datetime) -> type[datetime]:
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            if tz is None:
+                return instant.replace(tzinfo=None)
+            return instant.astimezone(tz)  # type: ignore[arg-type]
+
+    return FrozenDateTime
 
 
 class MailParsingTests(unittest.TestCase):
@@ -56,7 +90,7 @@ class MailParsingTests(unittest.TestCase):
         message.set_content("  Plain\ttext ")
         message.add_alternative("<p>HTML content</p>", subtype="html")
         message.add_attachment(b"secret attachment", maintype="text", subtype="plain", filename="x.txt")
-        parsed = app.BytesParser(policy=app.default).parsebytes(message.as_bytes())
+        parsed = BytesParser(policy=default).parsebytes(message.as_bytes())
         self.assertEqual(app.extract_text(parsed), "Plain text")
 
     def test_extract_text_cleans_html_and_truncates(self) -> None:
@@ -66,7 +100,7 @@ class MailParsingTests(unittest.TestCase):
             "<body><p>Hello&nbsp;world</p></body></html>",
             subtype="html",
         )
-        parsed = app.BytesParser(policy=app.default).parsebytes(message.as_bytes())
+        parsed = BytesParser(policy=default).parsebytes(message.as_bytes())
         self.assertEqual(app.extract_text(parsed), "Hello world")
         self.assertEqual(app.extract_text(parsed, max_chars=5), "Hello")
 
@@ -89,7 +123,7 @@ class MailParsingTests(unittest.TestCase):
     def test_send_telegram_notification_sends_text_only(self) -> None:
         response = Mock()
         response.json.return_value = {"ok": True}
-        with patch.object(app.requests, "post", return_value=response) as post:
+        with patch.object(mail_service.requests, "post", return_value=response) as post:
             app.send_telegram_notification(make_config(), "Важное письмо")
 
         post.assert_called_once_with(
@@ -187,6 +221,34 @@ class MailParsingTests(unittest.TestCase):
         dst_body = service.events.return_value.insert.call_args.kwargs["body"]
         self.assertEqual(dst_body["end"]["dateTime"], "2027-03-28T03:30:00+02:00")
 
+    def test_calendar_upcoming_events_uses_local_midnight_window(self) -> None:
+        config = app.CalendarConfig(
+            client_id="client",
+            client_secret="secret",
+            refresh_token="refresh",
+            calendar_id="primary",
+            timezone_name="Europe/Prague",
+        )
+        client = app.CalendarClient(config)
+        request = Mock()
+        request.execute.return_value = {"items": [{"id": "event"}]}
+        service = Mock()
+        service.events.return_value.list.return_value = request
+        client._service = service
+        now = datetime(2026, 12, 24, 3, 15, tzinfo=ZoneInfo("Europe/Prague"))
+
+        result = client.upcoming_events(now)
+
+        self.assertEqual(result, [{"id": "event"}])
+        service.events.return_value.list.assert_called_once_with(
+            calendarId="primary",
+            timeMin="2026-12-23T23:00:00+00:00",
+            timeMax="2027-01-01T23:00:00+00:00",
+            singleEvents=True,
+            orderBy="startTime",
+            maxResults=2500,
+        )
+
     def test_schedule_confirmation_creates_event_without_waiting_for_poll(self) -> None:
         zone = ZoneInfo("Europe/Prague")
         starts_at = datetime.now(zone) + timedelta(days=2)
@@ -221,7 +283,7 @@ class MailParsingTests(unittest.TestCase):
 
         result = asyncio.run(app.schedule_confirm(update, context))
 
-        self.assertEqual(result, app.ConversationHandler.END)
+        self.assertEqual(result, ConversationHandler.END)
         calendar_client.create_event.assert_called_once()
         query.answer.assert_awaited_once()
         query.edit_message_text.assert_awaited_once_with(
@@ -239,6 +301,386 @@ class MailParsingTests(unittest.TestCase):
         update.effective_chat.id = 123
         update.effective_chat.type = "group"
         self.assertFalse(app._authorized_private_chat(update, make_config()))
+
+
+class QuietHoursTests(unittest.TestCase):
+    def test_quiet_hours_boundaries_and_midnight_crossing(self) -> None:
+        cases = [
+            (datetime(2026, 12, 24, 0, 0), True),
+            (datetime(2026, 12, 24, 3, 15), True),
+            (datetime(2026, 12, 24, 6, 29), True),
+            (datetime(2026, 12, 24, 6, 30), False),
+            (datetime(2026, 12, 24, 6, 31), False),
+            (datetime(2026, 12, 24, 23, 59), False),
+        ]
+        for now, expected in cases:
+            with self.subTest(now=now):
+                self.assertEqual(app.is_quiet_hours(now, "00:00", "06:30"), expected)
+
+        self.assertTrue(
+            app.is_quiet_hours(datetime(2026, 12, 24, 23, 30), "23:00", "06:30")
+        )
+        self.assertTrue(
+            app.is_quiet_hours(datetime(2026, 12, 24, 6, 29), "23:00", "06:30")
+        )
+        self.assertFalse(
+            app.is_quiet_hours(datetime(2026, 12, 24, 6, 30), "23:00", "06:30")
+        )
+        self.assertFalse(
+            app.is_quiet_hours(datetime(2026, 12, 24, 12, 0), "12:00", "12:00")
+        )
+
+    def test_empty_and_invalid_quiet_hours(self) -> None:
+        self.assertFalse(app.is_quiet_hours(datetime(2026, 12, 24, 3), "", ""))
+        with patch.dict(
+            os.environ,
+            {"QUIET_HOURS_START": "", "QUIET_HOURS_END": ""},
+            clear=True,
+        ):
+            self.assertEqual(app.quiet_hours_from_environment(), (None, None))
+        with self.assertRaisesRegex(ValueError, "должны быть заданы вместе"):
+            app.parse_quiet_hours("00:00", "")
+        for value in ("0:00", "24:00", "12:60", "noon", " 00:00"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "формат"):
+                app.is_quiet_hours(datetime(2026, 12, 24, 3), value, "06:30")
+
+    def test_utc_instants_are_evaluated_after_prague_timezone_conversion(self) -> None:
+        winter_utc = datetime(2026, 1, 15, 23, 30, tzinfo=timezone.utc)
+        winter_prague = winter_utc.astimezone(ZoneInfo("Europe/Prague"))
+        self.assertEqual(winter_prague.strftime("%H:%M"), "00:30")
+        self.assertTrue(app.is_quiet_hours(winter_prague, "00:00", "06:30"))
+
+        summer_utc = datetime(2026, 7, 15, 22, 30, tzinfo=timezone.utc)
+        summer_prague = summer_utc.astimezone(ZoneInfo("Europe/Prague"))
+        self.assertEqual(summer_prague.strftime("%H:%M"), "00:30")
+        self.assertTrue(app.is_quiet_hours(summer_prague, "00:00", "06:30"))
+        outside_utc = datetime(2026, 7, 15, 21, 30, tzinfo=timezone.utc)
+        self.assertFalse(
+            app.is_quiet_hours(
+                outside_utc.astimezone(ZoneInfo("Europe/Prague")), "00:00", "06:30"
+            )
+        )
+
+    def _run_until_worker_sleep(
+        self, worker: object, *args: object, now: datetime
+    ) -> None:
+        with patch.object(workers, "datetime", frozen_clock(now)), patch.object(
+            workers.asyncio, "sleep", side_effect=asyncio.CancelledError
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(worker(*args))  # type: ignore[operator]
+
+    def test_email_worker_skips_quiet_poll_without_advancing_cursor_then_runs_at_end(self) -> None:
+        config = make_config()
+        calendar_config = app.CalendarConfig("id", "secret", "refresh", "primary", "Europe/Prague")
+        application = Mock()
+        application.bot_data = {"calendar_config": calendar_config}
+        now_quiet = datetime(2026, 12, 24, 3, 15, tzinfo=ZoneInfo("Europe/Prague"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            app.save_cursor(state_path, app.Cursor(77, 99))
+            before = state_path.read_text(encoding="utf-8")
+            with patch.object(workers, "check_mail") as check_mail, patch.object(
+                mail_service, "analyze_email"
+            ) as analyze, patch.object(mail_service, "send_telegram_notification") as notify:
+                self._run_until_worker_sleep(
+                    app.email_worker, application, config, now=now_quiet
+                )
+            check_mail.assert_not_called()
+            analyze.assert_not_called()
+            notify.assert_not_called()
+            self.assertEqual(state_path.read_text(encoding="utf-8"), before)
+
+        now_end = datetime(2026, 12, 24, 6, 30, tzinfo=ZoneInfo("Europe/Prague"))
+        with patch.object(workers, "asyncio") as asyncio_mock:
+            asyncio_mock.to_thread = AsyncMock(return_value=None)
+            asyncio_mock.sleep = AsyncMock(side_effect=asyncio.CancelledError)
+            with patch.object(workers, "datetime", frozen_clock(now_end)):
+                with self.assertRaises(asyncio.CancelledError):
+                    asyncio.run(app.email_worker(application, config))
+            asyncio_mock.to_thread.assert_awaited_once_with(workers.check_mail, config)
+
+    def test_calendar_worker_skips_and_then_sends_each_due_reminder_once(self) -> None:
+        config = make_config()
+        calendar_config = app.CalendarConfig("id", "secret", "refresh", "primary", "Europe/Prague")
+        event = {
+            "id": "today-event",
+            "summary": "Экзамен",
+            "start": {"date": "2026-12-24"},
+        }
+        client = Mock()
+        client.upcoming_events.return_value = [event]
+        application = Mock()
+        application.bot_data = {
+            "config": config,
+            "calendar_config": calendar_config,
+            "calendar_client": client,
+        }
+        application.bot.send_message = AsyncMock()
+        now_quiet = datetime(2026, 12, 24, 3, 15, tzinfo=ZoneInfo("Europe/Prague"))
+        now_end = datetime(2026, 12, 24, 6, 30, tzinfo=ZoneInfo("Europe/Prague"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "reminders.sqlite3"
+            app.init_reminder_store(db_path)
+            with patch.object(workers, "REMINDER_DB_PATH", db_path):
+                self._run_until_worker_sleep(
+                    app.calendar_reminder_worker, application, now=now_quiet
+                )
+                client.upcoming_events.assert_not_called()
+                application.bot.send_message.assert_not_awaited()
+                key = app.reminder_key(event, 0, "Europe/Prague")
+                self.assertFalse(app.was_reminder_sent(db_path, key))
+
+                self._run_until_worker_sleep(
+                    app.calendar_reminder_worker, application, now=now_end
+                )
+                self._run_until_worker_sleep(
+                    app.calendar_reminder_worker, application, now=now_end
+                )
+                self.assertEqual(client.upcoming_events.call_count, 2)
+                application.bot.send_message.assert_awaited_once()
+                self.assertTrue(app.was_reminder_sent(db_path, key))
+
+
+class ScheduleTextTests(unittest.TestCase):
+    def _context(
+        self, args: list[str], payload: dict[str, object] | None = None
+    ) -> tuple[Mock, Mock, Mock, Mock]:
+        config = make_config()
+        calendar_config = app.CalendarConfig(
+            "id", "secret", "refresh", "primary", "Europe/Prague"
+        )
+        gemini = Mock()
+        if payload is not None:
+            gemini.models.generate_content.return_value.text = json.dumps(
+                payload, ensure_ascii=False
+            )
+        calendar_client = Mock()
+        context = Mock()
+        context.args = args
+        context.user_data = {}
+        context.application.bot_data = {
+            "config": config,
+            "calendar_config": calendar_config,
+            "gemini_client": gemini,
+            "calendar_client": calendar_client,
+        }
+        update = Mock()
+        update.effective_chat.type = "private"
+        update.effective_chat.id = 123
+        update.effective_message.reply_text = AsyncMock()
+        return update, context, gemini, calendar_client
+
+    def test_text_schedule_parses_in_local_context_shows_summary_and_confirms_before_create(self) -> None:
+        now = datetime(2026, 12, 23, 12, 34, tzinfo=ZoneInfo("Europe/Prague"))
+        payload = schedule_result(assumption_note="Дата определена как ближайший будущий день.")
+        update, context, gemini, calendar_client = self._context(
+            ["завтра", "в", "14:30", "экзамен", "по", "линейной", "алгебре"],
+            payload,
+        )
+        calendar_client.create_event.return_value = {
+            "htmlLink": "https://calendar/event"
+        }
+
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            result = asyncio.run(app.schedule_start(update, context))
+        self.assertEqual(result, app.SCHEDULE_CONFIRM)
+        instruction = gemini.models.generate_content.call_args.kwargs[
+            "config"
+        ].system_instruction
+        self.assertIn("2026-12-23", instruction)
+        self.assertIn("среда", instruction)
+        self.assertIn("12:34", instruction)
+        self.assertIn("Europe/Prague", instruction)
+        self.assertIn("недоверенные данные", instruction)
+        self.assertIn("Допущение:", update.effective_message.reply_text.call_args.args[0])
+        self.assertIn("Длительность: 1 час", update.effective_message.reply_text.call_args.args[0])
+        calendar_client.create_event.assert_not_called()
+
+        query = Mock()
+        query.data = "schedule:confirm:yes"
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        confirm_update = Mock()
+        confirm_update.callback_query = query
+        with patch.object(scheduling, "datetime", frozen_clock(now)):
+            result = asyncio.run(app.schedule_confirm(confirm_update, context))
+        self.assertEqual(result, ConversationHandler.END)
+        calendar_client.create_event.assert_called_once()
+        self.assertEqual(
+            calendar_client.create_event.call_args.args[1:3],
+            ("Экзамен по линейной алгебре", "Экзамен"),
+        )
+        self.assertEqual(
+            calendar_client.create_event.call_args.args[3].strftime("%Y-%m-%d %H:%M"),
+            "2026-12-24 14:30",
+        )
+
+    def test_empty_schedule_still_starts_existing_step_by_step_dialog(self) -> None:
+        update, context, gemini, _ = self._context([])
+        now = datetime(2026, 12, 24, 3, 15, tzinfo=ZoneInfo("Europe/Prague"))
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            result = asyncio.run(app.schedule_start(update, context))
+        self.assertEqual(result, app.SCHEDULE_TITLE)
+        prompt = update.effective_message.reply_text.call_args
+        self.assertIn("Для отмены", prompt.args[0])
+        self.assertEqual(
+            prompt.kwargs["reply_markup"].inline_keyboard[0][0].callback_data,
+            "schedule:cancel",
+        )
+        gemini.models.generate_content.assert_not_called()
+
+    def test_schedule_response_python_validation_trims_title_and_rejects_bad_fields(self) -> None:
+        long_title = "Название" * 40
+        parsed = app.parse_schedule_response(
+            json.dumps(schedule_result(title=long_title), ensure_ascii=False)
+        )
+        self.assertEqual(len(parsed["title"]), 200)
+        for values in (
+            schedule_result(date="2026-2-03"),
+            schedule_result(time="9:30"),
+            schedule_result(event_type="work"),
+        ):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                app.parse_schedule_response(json.dumps(values, ensure_ascii=False))
+
+    def test_clarification_past_and_invalid_responses_do_not_create_events(self) -> None:
+        now = datetime(2026, 12, 24, 12, 0, tzinfo=ZoneInfo("Europe/Prague"))
+        scenarios = [
+            (schedule_result(needs_clarification=True, clarification_question="Уточните время."), "Уточните время."),
+            (schedule_result(date="2026-12-23"), "прошло"),
+            (schedule_result(date="2026-02-30"), "несуществующая дата"),
+            (schedule_result(time="25:10"), "формате ЧЧ:ММ"),
+            (schedule_result(event_type="концерт"), "Тип события"),
+        ]
+        for payload, expected in scenarios:
+            with self.subTest(expected=expected):
+                update, context, _, calendar_client = self._context(
+                    ["встреча", "завтра", "в", "14:30"], payload
+                )
+                with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+                    result = asyncio.run(app.schedule_start(update, context))
+                self.assertEqual(result, ConversationHandler.END)
+                self.assertIn(
+                    expected.lower(),
+                    update.effective_message.reply_text.call_args.args[0].lower(),
+                )
+                calendar_client.create_event.assert_not_called()
+
+    def test_invalid_json_and_gemini_failure_are_handled_without_crashing(self) -> None:
+        now = datetime(2026, 12, 23, 12, 0, tzinfo=ZoneInfo("Europe/Prague"))
+        for failure, expected in (
+            ("{broken", "Не удалось корректно разобрать текст"),
+            (RuntimeError("Gemini unavailable"), "Не удалось разобрать событие"),
+        ):
+            with self.subTest(expected=expected):
+                update, context, gemini, calendar_client = self._context(
+                    ["событие"], schedule_result()
+                )
+                if isinstance(failure, str):
+                    gemini.models.generate_content.return_value.text = failure
+                else:
+                    gemini.models.generate_content.side_effect = failure
+                with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+                    result = asyncio.run(app.schedule_start(update, context))
+                self.assertEqual(result, ConversationHandler.END)
+                self.assertIn(
+                    expected,
+                    update.effective_message.reply_text.call_args.args[0],
+                )
+                calendar_client.create_event.assert_not_called()
+
+    def test_foreign_chat_is_ignored_and_bot_suffixed_command_arguments_are_accepted(self) -> None:
+        update, context, gemini, calendar_client = self._context(
+            ["завтра", "в", "14:30"], schedule_result()
+        )
+        update.effective_chat.id = 456
+        result = asyncio.run(app.schedule_start(update, context))
+        self.assertEqual(result, ConversationHandler.END)
+        update.effective_message.reply_text.assert_not_awaited()
+        gemini.models.generate_content.assert_not_called()
+        calendar_client.create_event.assert_not_called()
+
+        now = datetime(2026, 12, 23, 12, 0, tzinfo=ZoneInfo("Europe/Prague"))
+        update, context, gemini, _ = self._context(
+            ["завтра", "в", "14:30"], schedule_result()
+        )
+        update.effective_message.text = "/schedule@BotName завтра в 14:30"
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            result = asyncio.run(app.schedule_start(update, context))
+        self.assertEqual(result, app.SCHEDULE_CONFIRM)
+        gemini.models.generate_content.assert_called_once()
+
+    def test_cancel_clears_text_schedule_confirmation(self) -> None:
+        update, context, _, _ = self._context([], None)
+        context.user_data["schedule_draft"] = {
+            "draft_id": "draft",
+            "title": "Экзамен",
+            "date": "2026-12-24",
+            "time": "14:30",
+            "type": "exam",
+        }
+        now = datetime(2026, 12, 24, 3, 15, tzinfo=ZoneInfo("Europe/Prague"))
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            result = asyncio.run(app.cancel_schedule(update, context))
+        self.assertEqual(result, ConversationHandler.END)
+        self.assertNotIn("schedule_draft", context.user_data)
+        update.effective_message.reply_text.assert_awaited_once_with(
+            "Ввод команды /schedule отменён."
+        )
+
+    def test_cancel_button_clears_dialog_and_unauthorized_cancel_is_ignored(self) -> None:
+        update, context, _, _ = self._context([], None)
+        context.user_data["schedule_draft"] = {"draft_id": "draft"}
+        query = Mock()
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update.callback_query = query
+        result = asyncio.run(app.cancel_schedule_callback(update, context))
+        self.assertEqual(result, ConversationHandler.END)
+        self.assertNotIn("schedule_draft", context.user_data)
+        query.answer.assert_awaited_once()
+        query.edit_message_text.assert_awaited_once_with(
+            "Ввод команды /schedule отменён."
+        )
+
+        update, context, _, _ = self._context([], None)
+        update.effective_chat.id = 456
+        context.user_data["schedule_draft"] = {"draft_id": "draft"}
+        query = Mock()
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update.callback_query = query
+        result = asyncio.run(app.cancel_schedule_callback(update, context))
+        self.assertEqual(result, ConversationHandler.END)
+        self.assertIn("schedule_draft", context.user_data)
+        query.answer.assert_not_awaited()
+        query.edit_message_text.assert_not_awaited()
+
+    def test_test_cli_still_sends_during_quiet_hours_without_reading_env_file(self) -> None:
+        class FakeLock:
+            def __enter__(self) -> "FakeLock":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        env = {
+            "TELEGRAM_TOKEN": "test-token",
+            "TELEGRAM_CHAT_ID": "123",
+            "QUIET_HOURS_START": "00:00",
+            "QUIET_HOURS_END": "06:30",
+        }
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            runtime, "load_dotenv"
+        ) as load_dotenv, patch.object(runtime, "configure_logging"), patch.object(
+            runtime, "RunLock", side_effect=lambda path: FakeLock()
+        ), patch.object(runtime, "run_test_notification") as send_test:
+            self.assertEqual(runtime.main(["--test"]), 0)
+        load_dotenv.assert_called_once()
+        send_test.assert_called_once()
 
 
 class CursorAndProcessingTests(unittest.TestCase):
@@ -259,8 +701,8 @@ class CursorAndProcessingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"
             mail = self.fake_imap()
-            with patch.object(app.imaplib, "IMAP4_SSL", return_value=mail), patch.object(
-                app, "analyze_email"
+            with patch.object(mail_service.imaplib, "IMAP4_SSL", return_value=mail), patch.object(
+                mail_service, "analyze_email"
             ) as analyze:
                 app.check_mail(make_config(), initialize=True, state_path=path)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"uidvalidity": 77, "last_uid": 99})
@@ -273,9 +715,9 @@ class CursorAndProcessingTests(unittest.TestCase):
             path = Path(directory) / "state.json"
             app.save_cursor(path, app.Cursor(77, 99))
             mail = self.fake_imap({100: mail_message()})
-            with patch.object(app.imaplib, "IMAP4_SSL", return_value=mail), patch.object(
-                app, "create_gemini_client", return_value=object()
-            ), patch.object(app, "analyze_email", side_effect=RuntimeError("API unavailable")):
+            with patch.object(mail_service.imaplib, "IMAP4_SSL", return_value=mail), patch.object(
+                mail_service, "create_gemini_client", return_value=object()
+            ), patch.object(mail_service, "analyze_email", side_effect=RuntimeError("API unavailable")):
                 app.check_mail(make_config(), state_path=path)
             self.assertEqual(app.read_cursor(path), app.Cursor(77, 99))
 
@@ -288,10 +730,10 @@ class CursorAndProcessingTests(unittest.TestCase):
                 "important": True,
                 "reason": "Нужно ответить сегодня",
             }
-            with patch.object(app.imaplib, "IMAP4_SSL", return_value=mail), patch.object(
-                app, "create_gemini_client", return_value=object()
-            ), patch.object(app, "analyze_email", return_value=result), patch.object(
-                app, "send_telegram_notification", side_effect=RuntimeError("Telegram unavailable")
+            with patch.object(mail_service.imaplib, "IMAP4_SSL", return_value=mail), patch.object(
+                mail_service, "create_gemini_client", return_value=object()
+            ), patch.object(mail_service, "analyze_email", return_value=result), patch.object(
+                mail_service, "send_telegram_notification", side_effect=RuntimeError("Telegram unavailable")
             ):
                 app.check_mail(make_config(), state_path=path)
             self.assertEqual(app.read_cursor(path), app.Cursor(77, 99))
