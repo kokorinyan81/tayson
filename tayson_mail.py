@@ -7,6 +7,7 @@ from tayson_app.settings import (
     DEFAULT_MODEL, DEFAULT_EMAIL_POLL_INTERVAL, DEFAULT_CALENDAR_POLL_INTERVAL,
     DEFAULT_QUIET_HOURS_START, DEFAULT_QUIET_HOURS_END, CALENDAR_SCOPE,
     REMINDER_OFFSETS, MAX_PER_RUN, MAX_BODY_CHARS, Config, CalendarConfig,
+    MapsConfig,
     parse_quiet_hours, quiet_hours_from_environment, is_quiet_hours,
     seconds_until_quiet_hours_end, _poll_interval,
 )
@@ -21,15 +22,20 @@ from tayson_app.calendar_service import (
     CalendarClient, init_reminder_store, reminder_key, reminder_message,
     due_reminders, save_sent_reminder, was_reminder_sent,
 )
+from tayson_app.location_service import (
+    LocationResult, LocationService, GoogleGeocodingProvider,
+)
 from tayson_app.scheduling import (
     EVENT_TYPES, EVENT_TYPE_INPUTS, SCHEDULE_JSON_FIELDS, schedule_parser_instruction,
-    parse_schedule_response, analyze_schedule_text, schedule_usage_hint,
+    normalize_location, parse_schedule_response, analyze_schedule_text, schedule_usage_hint,
     parse_scheduled_start,
 )
 from tayson_app.telegram_bot import (
-    SCHEDULE_TITLE, SCHEDULE_DATE, SCHEDULE_TIME, SCHEDULE_TYPE, SCHEDULE_CONFIRM,
+    SCHEDULE_TITLE, SCHEDULE_DATE, SCHEDULE_TIME, SCHEDULE_TYPE, SCHEDULE_LOCATION,
+    SCHEDULE_CONFIRM,
     _authorized_private_chat, start_command, schedule_start, schedule_title,
-    schedule_date, schedule_time, schedule_type, schedule_confirm, cancel_schedule,
+    schedule_date, schedule_time, schedule_type, schedule_location,
+    schedule_location_skip, schedule_confirm, cancel_schedule,
     cancel_schedule_callback, schedule_prompt_start, schedule_prompt_text,
     SCHEDULE_PROMPT, SCHEDULE_PROMPT_BUTTON, SCHEDULE_MANUAL_BUTTON,
     create_telegram_application,

@@ -8,9 +8,11 @@ from email.message import EmailMessage
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from unittest.mock import AsyncMock, Mock, patch
+from requests import Timeout
 
 import tayson_mail as app
 import tayson_app.mail as mail_service
+import tayson_app.location_service as location_service
 import tayson_app.runtime as runtime
 import tayson_app.scheduling as scheduling
 import tayson_app.telegram_bot as telegram_bot
@@ -45,6 +47,7 @@ def schedule_result(**overrides: object) -> dict[str, object]:
         "date": "2026-12-24",
         "time": "14:30",
         "event_type": "экзамен",
+        "location": None,
         "needs_clarification": False,
         "clarification_question": "",
         "assumption_note": "",
@@ -152,6 +155,25 @@ class MailParsingTests(unittest.TestCase):
             ("meeting", 0),
         ])
 
+    def test_reminder_message_includes_only_nonempty_location(self) -> None:
+        event = {
+            "summary": "Встреча",
+            "start": {"dateTime": "2026-12-24T12:00:00+01:00"},
+            "location": " улица Пушкина 14 ",
+        }
+        self.assertEqual(
+            app.reminder_message(event, 0),
+            "Событие сегодня: Встреча\n"
+            "Начало: 2026-12-24T12:00:00+01:00\n"
+            "Место: улица Пушкина 14",
+        )
+        without_location = dict(event)
+        without_location.pop("location")
+        self.assertEqual(
+            app.reminder_message(without_location, 0),
+            "Событие сегодня: Встреча\nНачало: 2026-12-24T12:00:00+01:00",
+        )
+
     def test_calendar_reminders_are_persistently_deduplicated(self) -> None:
         event = {"id": "event-1", "start": {"date": "2026-12-29"}}
         key = app.reminder_key(event, 7, "Europe/Prague")
@@ -216,6 +238,12 @@ class MailParsingTests(unittest.TestCase):
         second_body = service.events.return_value.insert.call_args_list[1].kwargs["body"]
         self.assertEqual(first_body["id"], second_body["id"])
         self.assertEqual(first_body["end"]["dateTime"], "2027-01-01T10:00:00+01:00")
+        self.assertNotIn("location", first_body)
+        client.create_event(
+            "located-draft", "Встреча", "Встреча", starts_at, "  улица Пушкина 14 "
+        )
+        located_body = service.events.return_value.insert.call_args.kwargs["body"]
+        self.assertEqual(located_body["location"], "улица Пушкина 14")
         dst_start = datetime(2027, 3, 28, 1, 30, tzinfo=ZoneInfo("Europe/Prague"))
         client.create_event("dst-draft", "Встреча", "Встреча", dst_start)
         dst_body = service.events.return_value.insert.call_args.kwargs["body"]
@@ -265,6 +293,8 @@ class MailParsingTests(unittest.TestCase):
         query.edit_message_text = AsyncMock()
         update = Mock()
         update.callback_query = query
+        update.effective_chat.type = "private"
+        update.effective_chat.id = 123
         calendar_config = app.CalendarConfig(
             client_id="client",
             client_secret="secret",
@@ -275,8 +305,9 @@ class MailParsingTests(unittest.TestCase):
         calendar_client = Mock()
         calendar_client.create_event.return_value = {"htmlLink": "https://calendar/event"}
         context = Mock()
-        context.user_data = {"schedule_draft": draft}
+        context.user_data = {"flows": {"schedule": {"kind": "schedule", "draft": draft}}}
         context.application.bot_data = {
+            "config": make_config(),
             "calendar_config": calendar_config,
             "calendar_client": calendar_client,
         }
@@ -289,7 +320,7 @@ class MailParsingTests(unittest.TestCase):
         query.edit_message_text.assert_awaited_once_with(
             "Событие добавлено: https://calendar/event"
         )
-        self.assertNotIn("schedule_draft", context.user_data)
+        self.assertNotIn("flows", context.user_data)
 
     def test_telegram_commands_are_restricted_to_configured_private_chat(self) -> None:
         update = Mock()
@@ -444,6 +475,137 @@ class QuietHoursTests(unittest.TestCase):
                 self.assertTrue(app.was_reminder_sent(db_path, key))
 
 
+class LocationServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = app.MapsConfig(
+            api_key="maps-test-key",
+            default_region="cz",
+            default_language="ru",
+        )
+
+    @staticmethod
+    def _response(status: str, results: list[dict[str, object]] | None = None) -> Mock:
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "status": status,
+            "results": results or [],
+        }
+        return response
+
+    def test_successful_lookup_returns_normalized_match_and_encoded_maps_url(self) -> None:
+        response = self._response(
+            "OK",
+            [{
+                "formatted_address": "Příkop 1, 602 00 Brno, Czechia",
+                "place_id": "place/with space",
+                "geometry": {"location": {"lat": 49.1951, "lng": 16.6068}},
+            }],
+        )
+        service = location_service.LocationService(self.config)
+        with patch.object(location_service.requests, "get", return_value=response) as get:
+            result = service.resolve("  Příkop   1, Brno ")
+        self.assertEqual(result.status, "matched")
+        self.assertEqual(result.formatted_address, "Příkop 1, 602 00 Brno, Czechia")
+        self.assertEqual(result.place_id, "place/with space")
+        self.assertEqual((result.lat, result.lng), (49.1951, 16.6068))
+        self.assertEqual(
+            result.maps_url,
+            "https://www.google.com/maps/search/?api=1&query="
+            "P%C5%99%C3%ADkop+1%2C+602+00+Brno%2C+Czechia&"
+            "query_place_id=place%2Fwith+space",
+        )
+        get.assert_called_once_with(
+            location_service.GEOCODING_URL,
+            params={
+                "address": "Příkop 1, Brno",
+                "key": "maps-test-key",
+                "language": "ru",
+                "region": "cz",
+            },
+            timeout=6,
+        )
+
+    def test_zero_results_is_cached_as_final_miss_without_retry(self) -> None:
+        service = location_service.LocationService(self.config)
+        with patch.object(
+            location_service.requests,
+            "get",
+            return_value=self._response("ZERO_RESULTS"),
+        ) as get:
+            result = service.resolve("  Unlisted  address ")
+        self.assertEqual(result.status, "zero_results")
+        self.assertEqual(result.formatted_address, "Unlisted address")
+        self.assertIsNone(result.maps_url)
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(service.resolve("Unlisted address"), result)
+        self.assertEqual(get.call_count, 1)
+
+    def test_successful_lookup_cache_uses_normalized_query_language_and_region(self) -> None:
+        response = self._response(
+            "OK",
+            [{
+                "formatted_address": "Address, Brno",
+                "place_id": "place-id",
+                "geometry": {"location": {"lat": 49.2, "lng": 16.6}},
+            }],
+        )
+        service = location_service.LocationService(self.config)
+        with patch.object(location_service.requests, "get", return_value=response) as get:
+            first = service.resolve("  Address   Brno ")
+            second = service.resolve("Address Brno")
+        self.assertEqual(first, second)
+        self.assertEqual(get.call_count, 1)
+
+        other_region = location_service.LocationService(
+            app.MapsConfig("maps-test-key", "us", "ru")
+        )
+        with patch.object(location_service.requests, "get", return_value=response) as get:
+            other_region.resolve("Address Brno")
+        self.assertEqual(get.call_args.kwargs["params"]["region"], "us")
+
+    def test_missing_api_key_returns_raw_location_without_http_request(self) -> None:
+        service = location_service.LocationService(app.MapsConfig())
+        with patch.object(location_service.requests, "get") as get:
+            result = service.resolve("  Main   Street ")
+        self.assertEqual(result.formatted_address, "Main Street")
+        self.assertEqual(result.status, "disabled")
+        self.assertIsNone(result.maps_url)
+        get.assert_not_called()
+
+    def test_invalid_request_and_transient_failure_are_single_attempt_raw_fallbacks(self) -> None:
+        service = location_service.LocationService(self.config)
+        invalid_response = self._response("INVALID_REQUEST")
+        with patch.object(
+            location_service.requests, "get", return_value=invalid_response
+        ) as get:
+            invalid = service.resolve("Invalid query")
+        self.assertEqual(invalid.status, "invalid_request")
+        self.assertEqual(invalid.formatted_address, "Invalid query")
+        get.assert_called_once()
+
+        with patch.object(
+            location_service.requests, "get", side_effect=Timeout
+        ) as get:
+            failed = service.resolve("Temporary failure")
+        self.assertEqual(failed.status, "unavailable")
+        self.assertEqual(failed.formatted_address, "Temporary failure")
+        get.assert_called_once()
+
+    def test_maps_configuration_defaults_and_empty_key(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "GOOGLE_MAPS_API_KEY": "",
+                "MAPS_DEFAULT_REGION": "",
+                "MAPS_DEFAULT_LANGUAGE": "",
+            },
+            clear=True,
+        ):
+            config = app.MapsConfig.from_environment()
+        self.assertEqual(config, app.MapsConfig("", "cz", "ru"))
+
+
 class ScheduleTextTests(unittest.TestCase):
     def _context(
         self, args: list[str], payload: dict[str, object] | None = None
@@ -466,12 +628,58 @@ class ScheduleTextTests(unittest.TestCase):
             "calendar_config": calendar_config,
             "gemini_client": gemini,
             "calendar_client": calendar_client,
+            "location_service": location_service.LocationService(app.MapsConfig()),
         }
         update = Mock()
         update.effective_chat.type = "private"
         update.effective_chat.id = 123
         update.effective_message.reply_text = AsyncMock()
         return update, context, gemini, calendar_client
+
+    def _manual_schedule_at_location(
+        self,
+    ) -> tuple[Mock, Mock, Mock]:
+        update, context, _, calendar_client = self._context([])
+        update.effective_message.text = ""
+        asyncio.run(telegram_bot.schedule_start(update, context))
+        update.effective_message.text = "Встреча"
+        asyncio.run(telegram_bot.schedule_title(update, context))
+        update.effective_message.text = "2026-12-24"
+        asyncio.run(telegram_bot.schedule_date(update, context))
+        update.effective_message.text = "14:30"
+        asyncio.run(telegram_bot.schedule_time(update, context))
+        query = Mock()
+        query.data = "schedule:type:meeting"
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update.callback_query = query
+        result = asyncio.run(telegram_bot.schedule_type(update, context))
+        self.assertEqual(result, app.SCHEDULE_LOCATION)
+        return update, context, calendar_client
+
+    def _confirm_schedule(self, context: Mock) -> Mock:
+        query = Mock()
+        query.data = "schedule:confirm:yes"
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update = Mock()
+        update.callback_query = query
+        update.effective_chat.type = "private"
+        update.effective_chat.id = 123
+        return update
+
+    def test_normalize_location_collapses_spaces_and_maps_empty_values_to_none(self) -> None:
+        self.assertEqual(
+            scheduling.normalize_location("  улица\t Пушкина \n14  "),
+            "улица Пушкина 14",
+        )
+        for value in (None, "", "  ", "-", "нет", "пропустить", "SKIP"):
+            with self.subTest(value=value):
+                self.assertIsNone(scheduling.normalize_location(value))
+        with self.assertRaisesRegex(ValueError, "200 символов"):
+            scheduling.normalize_location("а" * 201)
+        with self.assertRaisesRegex(ValueError, "строкой или null"):
+            scheduling.normalize_location(123)  # type: ignore[arg-type]
 
     def test_text_schedule_parses_in_local_context_shows_summary_and_confirms_before_create(self) -> None:
         now = datetime(2026, 12, 23, 12, 34, tzinfo=ZoneInfo("Europe/Prague"))
@@ -505,6 +713,8 @@ class ScheduleTextTests(unittest.TestCase):
         query.edit_message_text = AsyncMock()
         confirm_update = Mock()
         confirm_update.callback_query = query
+        confirm_update.effective_chat.type = "private"
+        confirm_update.effective_chat.id = 123
         with patch.object(scheduling, "datetime", frozen_clock(now)):
             result = asyncio.run(app.schedule_confirm(confirm_update, context))
         self.assertEqual(result, ConversationHandler.END)
@@ -517,6 +727,276 @@ class ScheduleTextTests(unittest.TestCase):
             calendar_client.create_event.call_args.args[3].strftime("%Y-%m-%d %H:%M"),
             "2026-12-24 14:30",
         )
+        self.assertIsNone(calendar_client.create_event.call_args.args[4])
+
+    def test_text_schedule_location_is_shown_and_passed_to_calendar(self) -> None:
+        now = datetime(2026, 12, 23, 12, 34, tzinfo=ZoneInfo("Europe/Prague"))
+        payload = schedule_result(
+            title="Встреча",
+            event_type="встреча",
+            location="улица Пушкина 14",
+        )
+        update, context, gemini, calendar_client = self._context(
+            ["встреча", "на", "улице", "Пушкина", "завтра", "в", "14:30"], payload
+        )
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            result = asyncio.run(telegram_bot.schedule_start(update, context))
+        self.assertEqual(result, app.SCHEDULE_CONFIRM)
+        self.assertIn(
+            "Место: улица Пушкина 14",
+            update.effective_message.reply_text.call_args.args[0],
+        )
+        instruction = gemini.models.generate_content.call_args.kwargs[
+            "config"
+        ].system_instruction
+        self.assertIn("строго необязательное", instruction)
+        self.assertIn("НИКОГДА", instruction)
+        self.assertIn("Запрещено додумывать", instruction)
+        self.assertIn("не выдумывай город", instruction)
+
+        query = Mock()
+        query.data = "schedule:confirm:yes"
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        confirm_update = Mock()
+        confirm_update.callback_query = query
+        confirm_update.effective_chat.type = "private"
+        confirm_update.effective_chat.id = 123
+        matched_response = Mock()
+        matched_response.raise_for_status.return_value = None
+        matched_response.json.return_value = {
+            "status": "OK",
+            "results": [{
+                "formatted_address": "Příkop 1, Brno, Czechia",
+                "place_id": "brno-place",
+                "geometry": {"location": {"lat": 49.2, "lng": 16.6}},
+            }],
+        }
+        context.application.bot_data["location_service"] = (
+            location_service.LocationService(
+                app.MapsConfig("maps-test-key", "cz", "ru")
+            )
+        )
+        with patch.object(
+            location_service.requests, "get", return_value=matched_response
+        ) as geocode, patch.object(scheduling, "datetime", frozen_clock(now)):
+            result = asyncio.run(telegram_bot.schedule_confirm(confirm_update, context))
+        self.assertEqual(result, ConversationHandler.END)
+        self.assertEqual(
+            calendar_client.create_event.call_args.args[4],
+            "Příkop 1, Brno, Czechia",
+        )
+        geocode.assert_called_once()
+        self.assertIn(
+            "https://www.google.com/maps/search/?api=1&query="
+            "P%C5%99%C3%ADkop+1%2C+Brno%2C+Czechia&query_place_id=brno-place",
+            query.edit_message_text.call_args.args[0],
+        )
+
+    def test_zero_results_keeps_raw_calendar_location_and_informs_user(self) -> None:
+        now = datetime(2026, 12, 23, 12, 34, tzinfo=ZoneInfo("Europe/Prague"))
+        update, context, _, calendar_client = self._context(
+            ["встреча", "на", "улице", "Пушкина", "завтра", "в", "14:30"],
+            schedule_result(title="Встреча", event_type="встреча", location="улица Пушкина"),
+        )
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            self.assertEqual(
+                asyncio.run(telegram_bot.schedule_start(update, context)),
+                app.SCHEDULE_CONFIRM,
+            )
+        query = Mock()
+        query.data = "schedule:confirm:yes"
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        confirm_update = Mock()
+        confirm_update.callback_query = query
+        confirm_update.effective_chat.type = "private"
+        confirm_update.effective_chat.id = 123
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {"status": "ZERO_RESULTS", "results": []}
+        context.application.bot_data["location_service"] = location_service.LocationService(
+            app.MapsConfig("maps-test-key")
+        )
+        with patch.object(
+            location_service.requests, "get", return_value=response
+        ) as geocode, patch.object(scheduling, "datetime", frozen_clock(now)):
+            asyncio.run(telegram_bot.schedule_confirm(confirm_update, context))
+        self.assertEqual(calendar_client.create_event.call_args.args[4], "улица Пушкина")
+        self.assertIn(
+            "Точный адрес не найден",
+            query.edit_message_text.call_args.args[0],
+        )
+        self.assertIn(
+            "сохранено исходное место",
+            query.edit_message_text.call_args.args[0],
+        )
+        geocode.assert_called_once()
+
+    def test_calendar_retry_reuses_saved_geocoding_result(self) -> None:
+        now = datetime(2026, 12, 23, 12, 34, tzinfo=ZoneInfo("Europe/Prague"))
+        update, context, _, calendar_client = self._context(
+            ["встреча", "завтра", "в", "14:30"],
+            schedule_result(title="Встреча", event_type="встреча", location="улица Пушкина"),
+        )
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            asyncio.run(telegram_bot.schedule_start(update, context))
+        geocoding = Mock()
+        geocoding.resolve.return_value = location_service.LocationResult(
+            "улица Пушкина, Brno",
+            "place-id",
+            49.2,
+            16.6,
+            "https://www.google.com/maps/search/?api=1&query=Brno",
+            "google_geocoding",
+            "matched",
+        )
+        context.application.bot_data["location_service"] = geocoding
+        calendar_client.create_event.side_effect = [
+            RuntimeError("Calendar unavailable"),
+            {"htmlLink": "https://calendar/event"},
+        ]
+        for _ in range(2):
+            query = Mock()
+            query.data = "schedule:confirm:yes"
+            query.answer = AsyncMock()
+            query.edit_message_text = AsyncMock()
+            confirm_update = Mock()
+            confirm_update.callback_query = query
+            confirm_update.effective_chat.type = "private"
+            confirm_update.effective_chat.id = 123
+            with patch.object(scheduling, "datetime", frozen_clock(now)):
+                asyncio.run(telegram_bot.schedule_confirm(confirm_update, context))
+        geocoding.resolve.assert_called_once_with("улица Пушкина")
+        self.assertEqual(calendar_client.create_event.call_count, 2)
+        self.assertEqual(
+            calendar_client.create_event.call_args.args[4],
+            "улица Пушкина, Brno",
+        )
+
+    def test_text_schedule_without_location_goes_directly_to_summary_without_payload_location(self) -> None:
+        now = datetime(2026, 12, 23, 12, 34, tzinfo=ZoneInfo("Europe/Prague"))
+        update, context, _, calendar_client = self._context(
+            ["встреча", "завтра", "в", "14:30"],
+            schedule_result(location=None, needs_clarification=False),
+        )
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            result = asyncio.run(telegram_bot.schedule_start(update, context))
+        self.assertEqual(result, app.SCHEDULE_CONFIRM)
+        self.assertEqual(update.effective_message.reply_text.await_count, 1)
+        self.assertIn("Место: не указано", update.effective_message.reply_text.call_args.args[0])
+        self.assertNotIn("локацию", update.effective_message.reply_text.call_args.args[0].lower())
+        context.application.bot_data["location_service"].resolve = Mock()
+
+        query = Mock()
+        query.data = "schedule:confirm:yes"
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        confirm_update = Mock()
+        confirm_update.callback_query = query
+        confirm_update.effective_chat.type = "private"
+        confirm_update.effective_chat.id = 123
+        with patch.object(scheduling, "datetime", frozen_clock(now)):
+            asyncio.run(telegram_bot.schedule_confirm(confirm_update, context))
+        self.assertIsNone(calendar_client.create_event.call_args.args[4])
+        context.application.bot_data["location_service"].resolve.assert_not_called()
+
+        config = app.CalendarConfig("id", "secret", "refresh", "primary", "Europe/Prague")
+        client = app.CalendarClient(config)
+        request = Mock()
+        request.execute.return_value = {"id": "event-id"}
+        service = Mock()
+        service.events.return_value.insert.return_value = request
+        client._service = service
+        client.create_event(
+            "without-location", "Встреча", "Встреча",
+            datetime(2027, 1, 1, 9, tzinfo=ZoneInfo("Europe/Prague")), None,
+        )
+        body = service.events.return_value.insert.call_args.kwargs["body"]
+        self.assertNotIn("location", body)
+        client.create_event(
+            "empty-location", "Встреча", "Встреча",
+            datetime(2027, 1, 1, 9, tzinfo=ZoneInfo("Europe/Prague")), "",
+        )
+        self.assertNotIn(
+            "location", service.events.return_value.insert.call_args.kwargs["body"]
+        )
+
+    def test_manual_schedule_location_is_summarized_and_passed_to_calendar(self) -> None:
+        now = datetime(2026, 12, 23, 12, 0, tzinfo=ZoneInfo("Europe/Prague"))
+        update, context, calendar_client = self._manual_schedule_at_location()
+        update.effective_message.text = "  улица   Пушкина 14 "
+        with patch.object(scheduling, "datetime", frozen_clock(now)):
+            result = asyncio.run(telegram_bot.schedule_location(update, context))
+        self.assertEqual(result, app.SCHEDULE_CONFIRM)
+        self.assertIn(
+            "Место: улица Пушкина 14",
+            update.effective_message.reply_text.call_args.args[0],
+        )
+        self.assertEqual(
+            [[button.text for button in row] for row in update.effective_message.reply_text.call_args.kwargs["reply_markup"].inline_keyboard],
+            [["Создать", "Отмена"]],
+        )
+        confirm_update = self._confirm_schedule(context)
+        with patch.object(scheduling, "datetime", frozen_clock(now)):
+            asyncio.run(telegram_bot.schedule_confirm(confirm_update, context))
+        self.assertEqual(calendar_client.create_event.call_args.args[4], "улица Пушкина 14")
+
+    def test_manual_schedule_location_can_be_skipped_by_button_or_dash(self) -> None:
+        now = datetime(2026, 12, 23, 12, 0, tzinfo=ZoneInfo("Europe/Prague"))
+        update, context, calendar_client = self._manual_schedule_at_location()
+        buttons = update.callback_query.edit_message_text.call_args.kwargs["reply_markup"]
+        self.assertEqual(
+            [button.text for button in buttons.inline_keyboard[0]],
+            ["Пропустить", "Отменить ввод"],
+        )
+        query = Mock()
+        query.data = "schedule:location:skip"
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update.callback_query = query
+        with patch.object(scheduling, "datetime", frozen_clock(now)):
+            result = asyncio.run(telegram_bot.schedule_location_skip(update, context))
+        self.assertEqual(result, app.SCHEDULE_CONFIRM)
+        self.assertIn("Место: не указано", query.edit_message_text.call_args.args[0])
+        confirm_update = self._confirm_schedule(context)
+        with patch.object(scheduling, "datetime", frozen_clock(now)):
+            asyncio.run(telegram_bot.schedule_confirm(confirm_update, context))
+        self.assertIsNone(calendar_client.create_event.call_args.args[4])
+
+        update, context, calendar_client = self._manual_schedule_at_location()
+        update.effective_message.text = "-"
+        with patch.object(scheduling, "datetime", frozen_clock(now)):
+            result = asyncio.run(telegram_bot.schedule_location(update, context))
+        self.assertEqual(result, app.SCHEDULE_CONFIRM)
+        self.assertIn(
+            "Место: не указано",
+            update.effective_message.reply_text.call_args.args[0],
+        )
+        confirm_update = self._confirm_schedule(context)
+        with patch.object(scheduling, "datetime", frozen_clock(now)):
+            asyncio.run(telegram_bot.schedule_confirm(confirm_update, context))
+        self.assertIsNone(calendar_client.create_event.call_args.args[4])
+
+    def test_cancel_at_manual_location_step_clears_schedule_flow(self) -> None:
+        update, context, _ = self._manual_schedule_at_location()
+        update.effective_message.text = "/cancel"
+        result = asyncio.run(telegram_bot.cancel_schedule(update, context))
+        self.assertEqual(result, ConversationHandler.END)
+        self.assertNotIn("flows", context.user_data)
+
+    def test_location_updates_are_ignored_for_allowed_and_foreign_chats(self) -> None:
+        update, context, _, _ = self._context([])
+        update.effective_message.location = Mock()
+        asyncio.run(telegram_bot._ignore_location_message(update, context))
+        update.effective_message.reply_text.assert_not_awaited()
+
+        update, context, _, _ = self._context([])
+        update.effective_chat.id = 456
+        update.effective_message.location = Mock()
+        asyncio.run(telegram_bot._ignore_location_message(update, context))
+        update.effective_message.reply_text.assert_not_awaited()
+        self.assertFalse(context.user_data)
 
     def test_empty_schedule_still_starts_existing_step_by_step_dialog(self) -> None:
         update, context, gemini, _ = self._context([])
@@ -604,10 +1084,25 @@ class ScheduleTextTests(unittest.TestCase):
             json.dumps(schedule_result(title=long_title), ensure_ascii=False)
         )
         self.assertEqual(len(parsed["title"]), 200)
+        parsed = app.parse_schedule_response(
+            json.dumps(
+                schedule_result(location="  улица\t Пушкина 14  "),
+                ensure_ascii=False,
+            )
+        )
+        self.assertEqual(parsed["location"], "улица Пушкина 14")
+        legacy_payload = schedule_result()
+        legacy_payload.pop("location")
+        self.assertIsNone(
+            app.parse_schedule_response(
+                json.dumps(legacy_payload, ensure_ascii=False)
+            )["location"]
+        )
         for values in (
             schedule_result(date="2026-2-03"),
             schedule_result(time="9:30"),
             schedule_result(event_type="work"),
+            schedule_result(location=123),
         ):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 app.parse_schedule_response(json.dumps(values, ensure_ascii=False))
@@ -681,32 +1176,32 @@ class ScheduleTextTests(unittest.TestCase):
 
     def test_cancel_clears_text_schedule_confirmation(self) -> None:
         update, context, _, _ = self._context([], None)
-        context.user_data["schedule_draft"] = {
+        context.user_data["flows"] = {"schedule": {"kind": "schedule", "draft": {
             "draft_id": "draft",
             "title": "Экзамен",
             "date": "2026-12-24",
             "time": "14:30",
             "type": "exam",
-        }
+        }}}
         now = datetime(2026, 12, 24, 3, 15, tzinfo=ZoneInfo("Europe/Prague"))
         with patch.object(telegram_bot, "datetime", frozen_clock(now)):
             result = asyncio.run(app.cancel_schedule(update, context))
         self.assertEqual(result, ConversationHandler.END)
-        self.assertNotIn("schedule_draft", context.user_data)
+        self.assertNotIn("flows", context.user_data)
         update.effective_message.reply_text.assert_awaited_once_with(
             "Ввод команды /schedule отменён."
         )
 
     def test_cancel_button_clears_dialog_and_unauthorized_cancel_is_ignored(self) -> None:
         update, context, _, _ = self._context([], None)
-        context.user_data["schedule_draft"] = {"draft_id": "draft"}
+        context.user_data["flows"] = {"schedule": {"kind": "schedule", "draft": {"draft_id": "draft"}}}
         query = Mock()
         query.answer = AsyncMock()
         query.edit_message_text = AsyncMock()
         update.callback_query = query
         result = asyncio.run(app.cancel_schedule_callback(update, context))
         self.assertEqual(result, ConversationHandler.END)
-        self.assertNotIn("schedule_draft", context.user_data)
+        self.assertNotIn("flows", context.user_data)
         query.answer.assert_awaited_once()
         query.edit_message_text.assert_awaited_once_with(
             "Ввод команды /schedule отменён."
@@ -714,14 +1209,14 @@ class ScheduleTextTests(unittest.TestCase):
 
         update, context, _, _ = self._context([], None)
         update.effective_chat.id = 456
-        context.user_data["schedule_draft"] = {"draft_id": "draft"}
+        context.user_data["flows"] = {"schedule": {"kind": "schedule", "draft": {"draft_id": "draft"}}}
         query = Mock()
         query.answer = AsyncMock()
         query.edit_message_text = AsyncMock()
         update.callback_query = query
         result = asyncio.run(app.cancel_schedule_callback(update, context))
         self.assertEqual(result, ConversationHandler.END)
-        self.assertIn("schedule_draft", context.user_data)
+        self.assertIn("schedule", context.user_data["flows"])
         query.answer.assert_not_awaited()
         query.edit_message_text.assert_not_awaited()
 

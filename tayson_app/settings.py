@@ -146,6 +146,24 @@ class CalendarConfig:
             timezone_name=timezone_name,
         )
 
+
+@dataclass(frozen=True)
+class MapsConfig:
+    api_key: str = ""
+    default_region: str = "cz"
+    default_language: str = "ru"
+
+    @classmethod
+    def from_environment(cls) -> "MapsConfig":
+        region = (os.getenv("MAPS_DEFAULT_REGION") or "").strip()
+        language = (os.getenv("MAPS_DEFAULT_LANGUAGE") or "").strip()
+        return cls(
+            api_key=(os.getenv("GOOGLE_MAPS_API_KEY") or "").strip(),
+            default_region=region or "cz",
+            default_language=language or "ru",
+        )
+
+
 def _poll_interval(name: str, default: int, minimum: int) -> int:
     value = os.getenv(name)
     if value is None or not value.strip():

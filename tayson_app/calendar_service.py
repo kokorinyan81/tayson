@@ -36,7 +36,12 @@ class CalendarClient:
         return self._service
 
     def create_event(
-        self, draft_id: str, title: str, event_type: str, starts_at: datetime
+        self,
+        draft_id: str,
+        title: str,
+        event_type: str,
+        starts_at: datetime,
+        location: str | None = None,
     ) -> dict[str, Any]:
         event_id = hashlib.sha256(draft_id.encode("utf-8")).hexdigest()[:32]
         zone = ZoneInfo(self.config.timezone_name)
@@ -50,6 +55,8 @@ class CalendarClient:
             "start": {"dateTime": starts_at.isoformat(), "timeZone": zone.key},
             "end": {"dateTime": ends_at.isoformat(), "timeZone": zone.key},
         }
+        if location and location.strip():
+            body["location"] = location.strip()
         with self._lock:
             service = self._get_service()
             try:
@@ -104,7 +111,11 @@ def reminder_message(event: dict[str, Any], offset_days: int) -> str:
         timing = "сегодня"
     else:
         timing = f"через {offset_days} дн."
-    return f"Событие {timing}: {title}\nНачало: {when}"
+    message = f"Событие {timing}: {title}\nНачало: {when}"
+    location = event.get("location")
+    if isinstance(location, str) and location.strip():
+        message += f"\nМесто: {location.strip()}"
+    return message
 
 def due_reminders(
     events: list[dict[str, Any]], now: datetime, timezone_name: str

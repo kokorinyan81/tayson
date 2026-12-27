@@ -15,6 +15,7 @@ from .settings import (
     LOCK_PATH,
     CalendarConfig,
     Config,
+    MapsConfig,
     quiet_hours_from_environment,
 )
 from .telegram_bot import create_telegram_application
@@ -104,7 +105,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 config = Config.from_environment()
                 calendar_config = CalendarConfig.from_environment()
-                application = create_telegram_application(config, calendar_config)
+                maps_config = MapsConfig.from_environment()
+                application = create_telegram_application(
+                    config, calendar_config, maps_config
+                )
                 application.run_polling()
         return 0
     except KeyboardInterrupt:
