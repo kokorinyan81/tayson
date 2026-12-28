@@ -4,8 +4,10 @@ import asyncio
 import html
 import json
 import math
+import re
 import uuid
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -19,6 +21,7 @@ from telegram import (
 )
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -32,6 +35,14 @@ from .calendar_service import CalendarEvent
 from .location_service import LocationResult, LocationService
 from .mail import create_gemini_client
 from .find_service import FindResult, FindService
+from .fx_service import (
+    FxService,
+    FxServiceError,
+    annotate_czk_prices_with_eur,
+    format_amount,
+    format_rate,
+    parse_fx_input,
+)
 from .places_service import PlaceCandidate, PlacesService
 from .scheduling import (
     EVENT_TYPES,
@@ -48,6 +59,7 @@ from .settings import (
     DEFAULT_EMAIL_POLL_INTERVAL,
     CalendarConfig,
     Config,
+    FxConfig,
     MapsConfig,
     _poll_interval,
 )
@@ -66,8 +78,12 @@ SCHEDULE_PROMPT_BUTTON = "🧠 По описанию"
 SCHEDULE_MANUAL_BUTTON = "✍️ Вручную"
 DELETE_EVENT_BUTTON = "🗑 Удалить событие"
 FIND_BUTTON = "Find"
+FX_BUTTON = "Обмен"
 FIND_LOCATION_BUTTON = "Отправить локацию"
 FIND_MANUAL_BUTTON = "Ввести вручную"
+FX_FLOW_TTL_SECONDS = 300
+FX_TARGET_CURRENCIES = ("CZK", "EUR", "USD", "UAH", "RUB")
+FX_STALE_SESSION_MESSAGE = "Сессия обмена устарела, нажмите «Обмен» или отправьте /fx."
 
 
 def _schedule_method_keyboard() -> ReplyKeyboardMarkup:
@@ -75,6 +91,7 @@ def _schedule_method_keyboard() -> ReplyKeyboardMarkup:
         [
             [SCHEDULE_PROMPT_BUTTON, SCHEDULE_MANUAL_BUTTON],
             [DELETE_EVENT_BUTTON, FIND_BUTTON],
+            [FX_BUTTON],
         ],
         resize_keyboard=True,
         is_persistent=True,
@@ -142,6 +159,14 @@ def _clear_find_flow(context: ContextTypes.DEFAULT_TYPE) -> None:
     flows = context.user_data.get("flows")
     if isinstance(flows, dict):
         flows.pop("find", None)
+        if not flows:
+            context.user_data.pop("flows", None)
+
+
+def _clear_fx_flow(context: ContextTypes.DEFAULT_TYPE) -> None:
+    flows = context.user_data.get("flows")
+    if isinstance(flows, dict):
+        flows.pop("fx", None)
         if not flows:
             context.user_data.pop("flows", None)
 
@@ -339,6 +364,7 @@ async def _ask_find_item(
 async def find_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized_private_chat(update, context.application.bot_data["config"]):
         return
+    _clear_fx_flow(context)
     _clear_schedule_flow(context)
     _clear_delete_flow(context)
     _clear_find_flow(context)
@@ -374,7 +400,12 @@ def _distance_label(distance_m: float) -> str:
     return f"{distance_m / 1000:.1f} км"
 
 
-def _format_find_results(result: FindResult) -> str:
+def _format_find_results(
+    result: FindResult,
+    fx_service: FxService | None = None,
+    *,
+    show_eur: bool = True,
+) -> str:
     if not result.places:
         return "Рядом подходящих мест не найдено."
     sections: list[str] = []
@@ -402,7 +433,10 @@ def _format_find_results(result: FindResult) -> str:
         price_line = ""
         if ranked.price_hint:
             has_price = True
-            price_line = f"Цена: {html.escape(ranked.price_hint)}\n"
+            price_hint = ranked.price_hint
+            if show_eur and fx_service is not None:
+                price_hint = annotate_czk_prices_with_eur(price_hint, fx_service)
+            price_line = f"Цена: {html.escape(price_hint)}\n"
         sections.append(
             f'{index}. <b>{role_label}</b>: <b>{name}</b> — {distance_note}\n'
             f"{address}{status_note}\n{price_line}{comment}\n"
@@ -414,8 +448,9 @@ def _format_find_results(result: FindResult) -> str:
         sections.append(html.escape(result.general_note))
     if has_price:
         sections.append(
-            "Цены приблизительные, по ценовому сегменту магазинов; наличие и точный "
-            "ценник проверяйте в магазине или по ссылке."
+            "Цены приблизительные за указанную единицу сравнения и по сегменту "
+            "магазина; цена упаковки, наличие и точный ценник могут отличаться — "
+            "проверьте их в магазине или по ссылке."
         )
     return "\n\n".join(sections)
 
@@ -423,6 +458,7 @@ def _format_find_results(result: FindResult) -> str:
 async def find_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized_private_chat(update, context.application.bot_data["config"]):
         return
+    _clear_fx_flow(context)
     _clear_find_flow(context)
     if update.effective_message:
         await update.effective_message.reply_text(
@@ -566,12 +602,340 @@ async def find_text(
     elif result.status in messages:
         await message.reply_text(messages[result.status])
     else:
-        await message.reply_text(_format_find_results(result), parse_mode="HTML")
+        rendered = await asyncio.to_thread(
+            _format_find_results,
+            result,
+            context.application.bot_data.get("fx_service"),
+            show_eur=getattr(
+                context.application.bot_data.get("fx_config"),
+                "show_eur_in_find",
+                True,
+            ),
+        )
+        await message.reply_text(
+            rendered,
+            parse_mode="HTML",
+        )
+
+
+def _get_fx_flow(context: ContextTypes.DEFAULT_TYPE) -> dict[str, object] | None:
+    flows = context.user_data.get("flows")
+    flow = flows.get("fx") if isinstance(flows, dict) else None
+    if not isinstance(flow, dict) or flow.get("flow") != "fx":
+        return None
+    try:
+        created_at = float(flow.get("created_at", 0))
+    except (TypeError, ValueError):
+        created_at = 0
+    if datetime.now().timestamp() - created_at >= FX_FLOW_TTL_SECONDS:
+        _clear_fx_flow(context)
+        return None
+    return flow
+
+
+def _touch_fx_flow(flow: dict[str, object]) -> None:
+    flow["created_at"] = datetime.now().timestamp()
+
+
+def _fx_cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("Отмена", callback_data="fx:c")]]
+    )
+
+
+def _fx_target_keyboard(source: str) -> InlineKeyboardMarkup:
+    targets = [code for code in FX_TARGET_CURRENCIES if code != source]
+    rows = [
+        [
+            InlineKeyboardButton(code, callback_data=f"fx:t:{code}")
+            for code in targets[index:index + 2]
+        ]
+        for index in range(0, len(targets), 2)
+    ]
+    rows.append([InlineKeyboardButton("Отмена", callback_data="fx:c")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _fx_result_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("В другую валюту", callback_data="fx:again"),
+            InlineKeyboardButton("Закрыть", callback_data="fx:c"),
+        ]]
+    )
+
+
+def _fx_service(context: ContextTypes.DEFAULT_TYPE) -> FxService:
+    service = context.application.bot_data.get("fx_service")
+    if service is not None and callable(getattr(service, "convert", None)):
+        return service
+    service = FxService(context.application.bot_data.get("fx_config"))
+    context.application.bot_data["fx_service"] = service
+    return service
+
+
+async def _fx_prompt_input(message: Any) -> None:
+    await message.reply_text(
+        "Введите сумму и код валюты (например: `1500 CZK` или `50 EUR`). "
+        "Можно сразу в одну строку: `1500 CZK UAH`.",
+        parse_mode="Markdown",
+        reply_markup=_fx_cancel_keyboard(),
+    )
+
+
+async def _fx_prompt_targets(message: Any, flow: dict[str, object]) -> None:
+    source = str(flow["from_code"])
+    await message.reply_text(
+        f"Выберите целевую валюту для {html.escape(source)} или введите любой "
+        "3-буквенный код вручную (например, PLN, GBP, HUF, RON, CHF).",
+        parse_mode="HTML",
+        reply_markup=_fx_target_keyboard(source),
+    )
+
+
+def _store_fx_input(
+    context: ContextTypes.DEFAULT_TYPE,
+    amount: Decimal,
+    from_code: str,
+) -> dict[str, object]:
+    flows = context.user_data.setdefault("flows", {})
+    flow: dict[str, object] = {
+        "flow": "fx",
+        "stage": "target",
+        "amount": str(amount),
+        "from_code": from_code,
+        "created_at": datetime.now().timestamp(),
+    }
+    flows["fx"] = flow
+    return flow
+
+
+async def _show_fx_conversion(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    target: str,
+) -> None:
+    flow = _get_fx_flow(context)
+    if flow is None:
+        query = update.callback_query
+        if query is not None:
+            await query.edit_message_text(FX_STALE_SESSION_MESSAGE)
+        elif update.effective_message:
+            await update.effective_message.reply_text(FX_STALE_SESSION_MESSAGE)
+        return
+    try:
+        amount = Decimal(str(flow["amount"]))
+        source = str(flow["from_code"])
+        result = await asyncio.to_thread(
+            _fx_service(context).convert, amount, source, target
+        )
+    except FxServiceError as error:
+        flow["stage"] = "target"
+        _touch_fx_flow(flow)
+        message = update.effective_message
+        query = update.callback_query
+        text = html.escape(str(error))
+        markup = _fx_target_keyboard(str(flow.get("from_code", "")))
+        if query is not None:
+            await query.edit_message_text(
+                text, parse_mode="HTML", reply_markup=markup
+            )
+        elif message is not None:
+            await message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+        return
+    except (KeyError, InvalidOperation, ValueError):
+        _clear_fx_flow(context)
+        query = update.callback_query
+        if query is not None:
+            await query.edit_message_text(FX_STALE_SESSION_MESSAGE)
+        elif update.effective_message:
+            await update.effective_message.reply_text(FX_STALE_SESSION_MESSAGE)
+        return
+
+    flow["stage"] = "result"
+    _touch_fx_flow(flow)
+    stale_note = (
+        " (из кэша, обновление временно недоступно)" if result.is_stale else ""
+    )
+    response = (
+        f"<b>{format_amount(amount)} {html.escape(source)} ≈ "
+        f"{format_amount(result.converted_amount)} {html.escape(target)}</b>\n"
+        f"Курс: 1 {html.escape(source)} = {format_rate(result.direct_rate)} "
+        f"{html.escape(target)} · 1 {html.escape(target)} = "
+        f"{format_rate(result.inverse_rate)} {html.escape(source)}\n"
+        f'Источник: <a href="{html.escape(result.source_url, quote=True)}">'
+        f"{html.escape(result.source_name)}</a> · данные на "
+        f"{html.escape(result.updated_at)}{stale_note}\n"
+        "Справочный курс без комиссии и спреда банка."
+    )
+    query = update.callback_query
+    if query is not None:
+        await query.edit_message_text(
+            response,
+            parse_mode="HTML",
+            reply_markup=_fx_result_keyboard(),
+        )
+    elif update.effective_message:
+        await update.effective_message.reply_text(
+            response,
+            parse_mode="HTML",
+            reply_markup=_fx_result_keyboard(),
+        )
+
+
+async def _process_fx_input(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    input_text: str,
+) -> None:
+    try:
+        amount, source, target = parse_fx_input(input_text)
+    except FxServiceError as error:
+        if update.effective_message:
+            await update.effective_message.reply_text(
+                str(error),
+                reply_markup=_fx_cancel_keyboard(),
+            )
+        return
+    flow = _store_fx_input(context, amount, source)
+    if target is None:
+        if update.effective_message:
+            await _fx_prompt_targets(update.effective_message, flow)
+        return
+    await _show_fx_conversion(update, context, target)
+
+
+async def fx_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized_private_chat(update, context.application.bot_data["config"]):
+        return
+    _clear_fx_flow(context)
+    _clear_find_flow(context)
+    _clear_schedule_flow(context)
+    _clear_delete_flow(context)
+    context.user_data.setdefault("flows", {})["fx"] = {
+        "flow": "fx",
+        "stage": "input",
+        "created_at": datetime.now().timestamp(),
+    }
+    if update.effective_message:
+        await _fx_prompt_input(update.effective_message)
+
+
+async def fx_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    if not _authorized_private_chat(update, context.application.bot_data["config"]):
+        return
+    _clear_fx_flow(context)
+    _clear_find_flow(context)
+    _clear_schedule_flow(context)
+    _clear_delete_flow(context)
+    arguments = getattr(context, "args", []) or []
+    if not arguments:
+        await fx_start(update, context)
+        return
+    context.user_data.setdefault("flows", {})["fx"] = {
+        "flow": "fx",
+        "stage": "input",
+        "created_at": datetime.now().timestamp(),
+    }
+    await _process_fx_input(update, context, " ".join(arguments))
+
+
+async def fx_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized_private_chat(update, context.application.bot_data["config"]):
+        return
+    message = update.effective_message
+    flow = _get_fx_flow(context)
+    if message is None or not message.text:
+        return
+    if flow is None:
+        await message.reply_text(FX_STALE_SESSION_MESSAGE)
+        return
+    text = message.text.strip()
+    if flow.get("stage") == "input":
+        _touch_fx_flow(flow)
+        await _process_fx_input(update, context, text)
+        return
+    if flow.get("stage") == "target":
+        if not re.fullmatch(r"[A-Za-z]{3}", text):
+            _touch_fx_flow(flow)
+            await message.reply_text(
+                "Введите целевой код из трёх латинских букв (например, EUR или PLN) "
+                "или нажмите кнопку валюты.",
+                reply_markup=_fx_target_keyboard(str(flow["from_code"])),
+            )
+            return
+        _touch_fx_flow(flow)
+        await _show_fx_conversion(update, context, text.upper())
+        return
+    await message.reply_text(
+        "Нажмите «В другую валюту» или начните новый обмен кнопкой «Обмен»."
+    )
+
+
+async def _fx_text_dispatch(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    message = update.effective_message
+    if message is not None and message.text in {
+        FX_BUTTON,
+        FIND_BUTTON,
+        DELETE_EVENT_BUTTON,
+        SCHEDULE_PROMPT_BUTTON,
+        SCHEDULE_MANUAL_BUTTON,
+    }:
+        return
+    flows = context.user_data.get("flows")
+    flow = flows.get("fx") if isinstance(flows, dict) else None
+    if isinstance(flow, dict) and flow.get("flow") == "fx":
+        await fx_text(update, context)
+        raise ApplicationHandlerStop
+
+
+async def fx_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized_private_chat(update, context.application.bot_data["config"]):
+        return
+    query = update.callback_query
+    if query is None:
+        return
+    await query.answer()
+    flow = _get_fx_flow(context)
+    if flow is None:
+        await query.edit_message_text(FX_STALE_SESSION_MESSAGE)
+        return
+    callback_data = query.data or ""
+    if callback_data == "fx:c":
+        _clear_fx_flow(context)
+        await query.edit_message_text("Обмен закрыт.")
+        return
+    if callback_data == "fx:again":
+        if flow.get("stage") not in {"result", "target"}:
+            _clear_fx_flow(context)
+            await query.edit_message_text(FX_STALE_SESSION_MESSAGE)
+            return
+        flow["stage"] = "target"
+        _touch_fx_flow(flow)
+        source = str(flow.get("from_code", ""))
+        await query.edit_message_text(
+            f"Выберите целевую валюту для {html.escape(source)} или введите любой "
+            "3-буквенный код вручную (например, PLN, GBP, HUF, RON, CHF).",
+            parse_mode="HTML",
+            reply_markup=_fx_target_keyboard(source),
+        )
+        return
+    match = re.fullmatch(r"fx:t:([A-Za-z]{3})", callback_data)
+    if match is None or flow.get("stage") != "target":
+        await query.edit_message_text(FX_STALE_SESSION_MESSAGE)
+        return
+    _touch_fx_flow(flow)
+    await _show_fx_conversion(update, context, match.group(1).upper())
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized_private_chat(update, context.application.bot_data["config"]):
         return
+    _clear_fx_flow(context)
     _clear_find_flow(context)
     if update.effective_message:
         await update.effective_message.reply_text(
@@ -586,6 +950,7 @@ async def schedule_prompt_start(
 ) -> int:
     if not _authorized_private_chat(update, context.application.bot_data["config"]):
         return ConversationHandler.END
+    _clear_fx_flow(context)
     _clear_find_flow(context)
     _clear_schedule_flow(context)
     if update.effective_message:
@@ -603,6 +968,7 @@ async def schedule_start(
 ) -> int:
     if not _authorized_private_chat(update, context.application.bot_data["config"]):
         return ConversationHandler.END
+    _clear_fx_flow(context)
     _clear_find_flow(context)
     arguments = getattr(context, "args", []) or []
     event_text = " ".join(arguments).strip()
@@ -976,11 +1342,19 @@ async def cancel_schedule(
     if not _authorized_private_chat(update, context.application.bot_data["config"]):
         return ConversationHandler.END
     was_delete = _delete_flow(context) is not None
+    was_fx = _get_fx_flow(context) is not None
     _clear_find_flow(context)
+    _clear_fx_flow(context)
     _clear_schedule_flow(context)
     _clear_delete_flow(context)
     if update.effective_message:
-        message = "Удаление отменено." if was_delete else "Ввод команды /schedule отменён."
+        message = (
+            "Удаление отменено."
+            if was_delete
+            else "Обмен отменён."
+            if was_fx
+            else "Ввод команды /schedule отменён."
+        )
         await update.effective_message.reply_text(message)
     return ConversationHandler.END
 
@@ -1003,6 +1377,7 @@ async def delete_start(
 ) -> None:
     if not _authorized_private_chat(update, context.application.bot_data["config"]):
         return
+    _clear_fx_flow(context)
     _clear_find_flow(context)
     _clear_delete_flow(context)
     message = update.effective_message
@@ -1173,6 +1548,7 @@ async def _post_init(application: Application) -> None:
             BotCommand("start", "Показать меню"),
             BotCommand("schedule", "Создать событие"),
             BotCommand("find", "Найти места рядом"),
+            BotCommand("fx", "Обмен валют"),
             BotCommand("delete", "Удалить событие"),
             BotCommand("cancel", "Отменить ввод"),
         ])
@@ -1180,6 +1556,24 @@ async def _post_init(application: Application) -> None:
         logger.warning(
             "Не удалось обновить меню команд Telegram: %s", _safe_error(error)
         )
+    config = application.bot_data.get("config")
+    if isinstance(config, Config):
+        try:
+            chat_id = int(config.telegram_chat_id)
+        except ValueError:
+            logger.error("TELEGRAM_CHAT_ID должен быть числом")
+        else:
+            try:
+                await application.bot.send_message(
+                    chat_id=chat_id,
+                    text="Бот запущен. Выберите действие:",
+                    reply_markup=_schedule_method_keyboard(),
+                )
+            except Exception as error:
+                logger.warning(
+                    "Не удалось показать меню Telegram при запуске: %s",
+                    _safe_error(error, config),
+                )
     await _start_background_workers(application)
 
 
@@ -1200,6 +1594,9 @@ def create_telegram_application(
     )
     application.bot_data["config"] = config
     application.bot_data["calendar_config"] = calendar_config
+    fx_config = FxConfig.from_environment()
+    application.bot_data["fx_config"] = fx_config
+    application.bot_data["fx_service"] = FxService(fx_config)
     maps = maps_config or MapsConfig.from_environment()
     application.bot_data["location_service"] = LocationService(maps)
     application.bot_data["places_service"] = PlacesService(
@@ -1258,6 +1655,14 @@ def create_telegram_application(
     )
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("find", find_command))
+    application.add_handler(CommandHandler("fx", fx_command))
+    application.add_handler(
+        MessageHandler(filters.Regex(f"^{FX_BUTTON}$"), fx_start)
+    )
+    application.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, _fx_text_dispatch),
+        group=-1,
+    )
     application.add_handler(
         MessageHandler(filters.Regex(f"^{FIND_BUTTON}$"), find_start)
     )
@@ -1277,6 +1682,7 @@ def create_telegram_application(
         )
     )
     application.add_handler(CommandHandler("cancel", cancel_schedule))
+    application.add_handler(CallbackQueryHandler(fx_callback, pattern=r"^fx:"))
     application.add_handler(CallbackQueryHandler(find_cancel_callback, pattern=r"^find:cancel$"))
     return application
 

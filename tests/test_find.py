@@ -82,6 +82,7 @@ def plan_json(**overrides: object) -> str:
         "city_budget_query": "OBI",
         "budget_price_range": "~40–90 Kč",
         "mid_price_range": "~100–250 Kč",
+        "price_unit": "1 ks",
         "is_too_vague": False,
         "clarification_question": "",
         "general_note": "Обычно это продают в хозяйственных магазинах.",
@@ -93,6 +94,7 @@ def plan_json(**overrides: object) -> str:
             "city_budget_query",
             "budget_price_range",
             "mid_price_range",
+            "price_unit",
         ):
             plan[key] = None
     plan.update(overrides)
@@ -262,6 +264,8 @@ class FindServiceTests(unittest.TestCase):
         self.assertEqual(call["contents"], "что-то")
         self.assertIn("cz", call["config"].system_instruction)
         self.assertIn("русском", call["config"].system_instruction)
+        self.assertIn("100 g", call["config"].system_instruction)
+        self.assertIn("ценой именно за эту единицу", call["config"].system_instruction)
         self.assertNotIn("49.1951", str(call))
         self.assertNotIn("16.6068", str(call))
         self.assertEqual(result.status, "clarification")
@@ -289,6 +293,7 @@ class FindServiceTests(unittest.TestCase):
                 specialty_query="výtvarné potřeby",
                 mass_market_query="Pepco",
                 city_budget_query="Action",
+                price_unit="100 g",
             ),
             rank_json([
                 {"role": "nearest", "index": 0, "price_hint": "", "comment": "Близко."},
@@ -330,11 +335,16 @@ class FindServiceTests(unittest.TestCase):
             [place.candidate.place_id for place in result.places],
             ["nearest", "budget", "balanced", "city"],
         )
-        self.assertEqual(result.places[1].price_hint, "~40–90 Kč, дискаунтер")
-        self.assertEqual(result.places[2].price_hint, "~100–250 Kč, средний сегмент")
+        self.assertEqual(
+            result.places[1].price_hint, "~40–90 Kč за 100 г, дискаунтер"
+        )
+        self.assertEqual(
+            result.places[2].price_hint, "~100–250 Kč за 100 г, средний сегмент"
+        )
         rank_contents = client.models.generate_content.call_args_list[1].kwargs["contents"]
         self.assertNotIn("latitude", rank_contents)
         self.assertNotIn("longitude", rank_contents)
+        self.assertIn('"price_unit":"100 g"', rank_contents)
         for request in post.call_args_list:
             self.assertEqual(
                 request.kwargs["headers"]["X-Goog-FieldMask"], ALLOWED_FIELD_MASK
@@ -424,6 +434,7 @@ class FindServiceTests(unittest.TestCase):
             places,
             "~40–90 Kč",
             "~100–250 Kč",
+            "1 ks",
             2,
             candidate_sources=sources,
             local_radius_meters=1000,
@@ -470,7 +481,8 @@ class FindServiceTests(unittest.TestCase):
             result = service.find("глина для лепки", 49.2, 16.6)
         self.assertEqual(len(result.places), 1)
         self.assertEqual(
-            result.places[0].price_hint, "~100–250 Kč, средний сегмент"
+            result.places[0].price_hint,
+            "~100–250 Kč за штуку, средний сегмент",
         )
 
 
@@ -734,7 +746,7 @@ class FindTelegramTests(unittest.TestCase):
         self.assertIn("A &lt; B &amp; C", rendered)
         self.assertIn("id&amp;", rendered)
         self.assertIn("_", rendered)
-        self.assertIn("ценник проверяйте в магазине или по ссылке", rendered)
+        self.assertIn("проверьте их в магазине или по ссылке", rendered)
         self.assertNotIn("ориентир по цене не определён", rendered)
 
     def test_city_budget_slot_shows_role_distance_and_single_price_note(self) -> None:
@@ -761,6 +773,37 @@ class FindTelegramTests(unittest.TestCase):
         )
         self.assertNotIn("Цена:", no_price)
         self.assertNotIn("Цены приблизительные", no_price)
+
+    def test_price_hint_adds_eur_after_kc_without_changing_comparison_unit(self) -> None:
+        from tayson_app.find_service import FindResult, RankedPlace
+        from tayson_app.fx_service import FxService
+        from tayson_app.settings import FxConfig
+
+        result = FindResult(
+            "ok",
+            (
+                RankedPlace(
+                    candidate("eur-price"),
+                    "~40–90 Kč за 100 г",
+                    "Цена за стандартную единицу.",
+                ),
+            ),
+        )
+        response = Mock()
+        response.raise_for_status = Mock()
+        response.json.return_value = {
+            "result": "success",
+            "rates": {"USD": 1, "CZK": 25, "EUR": 0.92},
+            "time_last_update_utc": "Mon, 28 Dec 2026 12:00:00 +0000",
+            "time_next_update_unix": 1_800_000_600,
+        }
+        service = FxService(FxConfig())
+        with patch("tayson_app.fx_service.requests.get", return_value=response):
+            rendered = telegram_bot._format_find_results(result, service)
+        self.assertIn(
+            "~40–90 Kč (~1.47–3.31 €) за 100 г",
+            rendered,
+        )
 
 
 class FindSettingsTests(unittest.TestCase):

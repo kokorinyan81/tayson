@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -36,6 +37,9 @@ REMINDER_OFFSETS = (7, 3, 1, 0)
 MAX_PER_RUN = 10
 
 MAX_BODY_CHARS = 2500
+
+DEFAULT_FX_API_URL = "https://open.er-api.com/v6/latest/USD"
+DEFAULT_FX_CACHE_TTL_SECONDS = 21600
 
 
 @dataclass(frozen=True)
@@ -72,6 +76,41 @@ class Config:
             quiet_hours_start=quiet_hours_start,
             quiet_hours_end=quiet_hours_end,
         )
+
+
+@dataclass(frozen=True)
+class FxConfig:
+    api_url: str = DEFAULT_FX_API_URL
+    cache_ttl_seconds: int = DEFAULT_FX_CACHE_TTL_SECONDS
+    show_eur_in_find: bool = True
+
+    @classmethod
+    def from_environment(cls) -> "FxConfig":
+        api_url = (os.getenv("FX_API_URL") or DEFAULT_FX_API_URL).strip()
+        parsed_url = urlsplit(api_url)
+        if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+            raise ValueError("FX_API_URL должен быть корректным URL со схемой http или https")
+
+        raw_ttl = os.getenv("FX_CACHE_TTL_SECONDS")
+        if raw_ttl is None or not raw_ttl.strip():
+            ttl = DEFAULT_FX_CACHE_TTL_SECONDS
+        else:
+            try:
+                ttl = int(raw_ttl)
+            except ValueError as error:
+                raise ValueError("FX_CACHE_TTL_SECONDS должен быть целым числом секунд") from error
+        if ttl < 60:
+            raise ValueError("FX_CACHE_TTL_SECONDS должен быть не меньше 60 секунд")
+
+        raw_show_eur = os.getenv("FX_SHOW_EUR_IN_FIND", "true").strip().casefold()
+        if raw_show_eur in {"1", "true", "yes", "on"}:
+            show_eur = True
+        elif raw_show_eur in {"0", "false", "no", "off"}:
+            show_eur = False
+        else:
+            raise ValueError("FX_SHOW_EUR_IN_FIND должен быть логическим значением")
+        return cls(api_url, ttl, show_eur)
+
 
 def parse_quiet_hours(start: str | None, end: str | None) -> tuple[time, time] | None:
     start_value = "" if start is None else start

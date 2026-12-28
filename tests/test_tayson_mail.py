@@ -777,6 +777,42 @@ class DeleteFlowTests(unittest.TestCase):
         self.assertIn("delete", [command.command for command in commands])
         self.assertIn("find", [command.command for command in commands])
 
+    def test_post_init_sends_persistent_keyboard_to_configured_chat(self) -> None:
+        application = Mock()
+        application.bot_data = {
+            "config": make_config(),
+        }
+        application.bot.set_my_commands = AsyncMock()
+        application.bot.send_message = AsyncMock()
+        with patch.object(
+            telegram_bot, "_start_background_workers", new=AsyncMock()
+        ) as start_workers:
+            asyncio.run(telegram_bot._post_init(application))
+        application.bot.send_message.assert_awaited_once()
+        call = application.bot.send_message.call_args.kwargs
+        self.assertEqual(call["chat_id"], 123)
+        self.assertIn("Бот запущен", call["text"])
+        self.assertEqual(
+            [button.text for button in call["reply_markup"].keyboard[1]],
+            [telegram_bot.DELETE_EVENT_BUTTON, telegram_bot.FIND_BUTTON],
+        )
+        self.assertTrue(call["reply_markup"].is_persistent)
+        start_workers.assert_awaited_once_with(application)
+
+    def test_startup_keyboard_send_failure_does_not_prevent_worker_start(self) -> None:
+        application = Mock()
+        application.bot_data = {"config": make_config()}
+        application.bot.set_my_commands = AsyncMock()
+        application.bot.send_message = AsyncMock(
+            side_effect=RuntimeError("Telegram unavailable")
+        )
+        with patch.object(
+            telegram_bot, "_start_background_workers", new=AsyncMock()
+        ) as start_workers, patch.object(telegram_bot.logger, "warning") as warning:
+            asyncio.run(telegram_bot._post_init(application))
+        warning.assert_called_once()
+        start_workers.assert_awaited_once_with(application)
+
 
 class QuietHoursTests(unittest.TestCase):
     def test_quiet_hours_boundaries_and_midnight_crossing(self) -> None:
@@ -1466,6 +1502,7 @@ class ScheduleTextTests(unittest.TestCase):
             [
                 [app.SCHEDULE_PROMPT_BUTTON, app.SCHEDULE_MANUAL_BUTTON],
                 [app.DELETE_EVENT_BUTTON, app.FIND_BUTTON],
+                [app.FX_BUTTON],
             ],
         )
 
