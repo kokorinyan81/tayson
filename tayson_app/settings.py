@@ -152,16 +152,96 @@ class MapsConfig:
     api_key: str = ""
     default_region: str = "cz"
     default_language: str = "ru"
+    find_radius_meters: float = 5000
+    find_max_results: int = 4
+    find_daily_limit: int = 30
+    find_cache_ttl_seconds: int = 1800
+    find_city_radius_meters: float = 20000
 
     @classmethod
     def from_environment(cls) -> "MapsConfig":
         region = (os.getenv("MAPS_DEFAULT_REGION") or "").strip()
         language = (os.getenv("MAPS_DEFAULT_LANGUAGE") or "").strip()
+        find_radius_meters = _find_radius_from_environment()
         return cls(
             api_key=(os.getenv("GOOGLE_MAPS_API_KEY") or "").strip(),
             default_region=region or "cz",
             default_language=language or "ru",
+            find_radius_meters=find_radius_meters,
+            find_max_results=_find_max_results_from_environment(),
+            find_daily_limit=_find_daily_limit_from_environment(),
+            find_cache_ttl_seconds=_find_cache_ttl_from_environment(),
+            find_city_radius_meters=_find_city_radius_from_environment(
+                find_radius_meters
+            ),
         )
+
+
+def _find_radius_from_environment() -> float:
+    value = os.getenv("FIND_RADIUS_METERS")
+    if value is None or not value.strip():
+        return 5000
+    try:
+        radius = float(value)
+    except ValueError as error:
+        raise ValueError("FIND_RADIUS_METERS должен быть числом") from error
+    if not 100 <= radius <= 50000:
+        raise ValueError("FIND_RADIUS_METERS должен быть в диапазоне 100..50000")
+    return radius
+
+
+def _find_city_radius_from_environment(local_radius: float) -> float:
+    value = os.getenv("FIND_CITY_RADIUS_METERS")
+    if value is None or not value.strip():
+        radius = 20000
+    else:
+        try:
+            radius = float(value)
+        except ValueError as error:
+            raise ValueError("FIND_CITY_RADIUS_METERS должен быть числом") from error
+    if not 1000 <= radius <= 50000:
+        raise ValueError("FIND_CITY_RADIUS_METERS должен быть в диапазоне 1000..50000")
+    if radius < local_radius:
+        raise ValueError(
+            "FIND_CITY_RADIUS_METERS должен быть не меньше FIND_RADIUS_METERS"
+        )
+    return radius
+
+
+def _find_max_results_from_environment() -> int:
+    value = os.getenv("FIND_MAX_RESULTS")
+    if value is None or not value.strip():
+        return 4
+    try:
+        return min(4, max(1, int(value)))
+    except ValueError as error:
+        raise ValueError("FIND_MAX_RESULTS должен быть целым числом") from error
+
+
+def _find_daily_limit_from_environment() -> int:
+    value = os.getenv("FIND_DAILY_LIMIT")
+    if value is None or not value.strip():
+        return 30
+    try:
+        limit = int(value)
+    except ValueError as error:
+        raise ValueError("FIND_DAILY_LIMIT должен быть целым числом") from error
+    if limit < 1:
+        raise ValueError("FIND_DAILY_LIMIT должен быть не меньше 1")
+    return limit
+
+
+def _find_cache_ttl_from_environment() -> int:
+    value = os.getenv("FIND_CACHE_TTL_SECONDS")
+    if value is None or not value.strip():
+        return 1800
+    try:
+        ttl = int(value)
+    except ValueError as error:
+        raise ValueError("FIND_CACHE_TTL_SECONDS должен быть целым числом") from error
+    if ttl < 0:
+        raise ValueError("FIND_CACHE_TTL_SECONDS должен быть не меньше 0")
+    return ttl
 
 
 def _poll_interval(name: str, default: int, minimum: int) -> int:

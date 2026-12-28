@@ -29,6 +29,7 @@ def _safe_error(error: Exception, config: Config | None = None) -> str:
         os.getenv("GEMINI_API_KEY", ""),
         os.getenv("GMAIL_APP_PASSWORD", ""),
         os.getenv("TELEGRAM_TOKEN", ""),
+        os.getenv("GOOGLE_MAPS_API_KEY", ""),
         os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", ""),
         os.getenv("GOOGLE_OAUTH_REFRESH_TOKEN", ""),
     }
@@ -40,4 +41,3 @@ def _safe_error(error: Exception, config: Config | None = None) -> str:
         if secret:
             message = message.replace(secret, "[скрыто]")
     return f"{type(error).__name__}: {message[:160]}"
-

@@ -775,6 +775,7 @@ class DeleteFlowTests(unittest.TestCase):
             asyncio.run(telegram_bot._post_init(application))
         commands = application.bot.set_my_commands.call_args.args[0]
         self.assertIn("delete", [command.command for command in commands])
+        self.assertIn("find", [command.command for command in commands])
 
 
 class QuietHoursTests(unittest.TestCase):
@@ -1464,7 +1465,7 @@ class ScheduleTextTests(unittest.TestCase):
             [[button.text for button in row] for row in markup.keyboard],
             [
                 [app.SCHEDULE_PROMPT_BUTTON, app.SCHEDULE_MANUAL_BUTTON],
-                [app.DELETE_EVENT_BUTTON],
+                [app.DELETE_EVENT_BUTTON, app.FIND_BUTTON],
             ],
         )
 
@@ -1509,6 +1510,7 @@ class ScheduleTextTests(unittest.TestCase):
 
         commands = application.bot.set_my_commands.call_args.args[0]
         self.assertIn("schedule", [command.command for command in commands])
+        self.assertIn("find", [command.command for command in commands])
         self.assertIn("cancel", [command.command for command in commands])
         application.bot.set_my_commands.assert_awaited_once()
         start_workers.assert_awaited_once_with(application)
@@ -1708,13 +1710,17 @@ class CursorAndProcessingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"
             mail = self.fake_imap()
-            with patch.object(mail_service.imaplib, "IMAP4_SSL", return_value=mail), patch.object(
+            with patch.object(
+                mail_service.imaplib, "IMAP4_SSL", return_value=mail
+            ) as factory, patch.object(
                 mail_service, "analyze_email"
             ) as analyze:
                 app.check_mail(make_config(), initialize=True, state_path=path)
+            factory.assert_called_once_with("imap.gmail.com", 993, timeout=30)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"uidvalidity": 77, "last_uid": 99})
             mail.status.assert_called_once_with("INBOX", "(UIDVALIDITY UIDNEXT)")
             mail.select.assert_not_called()
+            mail.logout.assert_called_once()
             analyze.assert_not_called()
 
     def test_api_error_does_not_advance_cursor(self) -> None:
@@ -1744,6 +1750,55 @@ class CursorAndProcessingTests(unittest.TestCase):
             ):
                 app.check_mail(make_config(), state_path=path)
             self.assertEqual(app.read_cursor(path), app.Cursor(77, 99))
+
+    def test_imap_read_timeout_closes_socket_without_logout_or_cursor_advance(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            app.save_cursor(path, app.Cursor(77, 99))
+            before = path.read_text(encoding="utf-8")
+            mail = self.fake_imap()
+
+            def timeout_on_fetch(command: str, *args: object) -> tuple[str, list[bytes]]:
+                if command == "search":
+                    return "OK", [b"100"]
+                raise TimeoutError("The read operation timed out")
+
+            mail.uid.side_effect = timeout_on_fetch
+            with patch.object(
+                mail_service.imaplib, "IMAP4_SSL", return_value=mail
+            ), patch.object(mail_service.logger, "warning") as warning:
+                with self.assertRaises(TimeoutError):
+                    app.check_mail(make_config(), state_path=path)
+            mail.shutdown.assert_called_once()
+            mail.logout.assert_not_called()
+            warning.assert_not_called()
+            self.assertEqual(path.read_text(encoding="utf-8"), before)
+            self.assertEqual(app.read_cursor(path), app.Cursor(77, 99))
+
+    def test_email_worker_warns_on_timeout_and_runs_next_cycle(self) -> None:
+        config = make_config()
+        calendar_config = app.CalendarConfig(
+            "id", "secret", "refresh", "primary", "Europe/Prague"
+        )
+        application = Mock()
+        application.bot_data = {"calendar_config": calendar_config}
+        now = datetime(2026, 12, 24, 10, 0, tzinfo=ZoneInfo("Europe/Prague"))
+        with patch.object(workers, "datetime", frozen_clock(now)), patch.object(
+            workers.asyncio,
+            "to_thread",
+            new=AsyncMock(side_effect=[TimeoutError("temporary timeout"), None]),
+        ) as to_thread, patch.object(
+            workers.asyncio,
+            "sleep",
+            new=AsyncMock(side_effect=[None, asyncio.CancelledError]),
+        ), patch.object(workers.logger, "warning") as warning, patch.object(
+            workers.logger, "error"
+        ) as error:
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(app.email_worker(application, config))
+        self.assertEqual(to_thread.await_count, 2)
+        warning.assert_called_once()
+        error.assert_not_called()
 
 
 if __name__ == "__main__":

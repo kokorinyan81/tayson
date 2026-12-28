@@ -225,6 +225,7 @@ def check_mail(
 ) -> None:
     factory = imap_factory or imaplib.IMAP4_SSL
     mail = factory("imap.gmail.com", 993, timeout=30)
+    transport_failed = False
     try:
         mail.login(config.gmail_user, config.gmail_app_password)
         uidvalidity, uidnext = parse_status(mail.status("INBOX", "(UIDVALIDITY UIDNEXT)"))
@@ -307,8 +308,37 @@ def check_mail(
             current_uid = uid
             save_cursor(state_path, Cursor(uidvalidity, current_uid))
             logger.info("uid=%s status=notified sender=%s subject=%s", uid, sender, subject)
+    except (TimeoutError, OSError):
+        transport_failed = True
+        raise
     finally:
-        try:
-            mail.logout()
-        except Exception as error:
-            logger.warning("IMAP logout завершился ошибкой: %s", _safe_error(error, config))
+        if transport_failed:
+            try:
+                mail.shutdown()
+            except (AttributeError, OSError):
+                sock = getattr(mail, "sock", None)
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        else:
+            try:
+                mail.logout()
+            except (TimeoutError, OSError) as error:
+                try:
+                    mail.shutdown()
+                except (AttributeError, OSError):
+                    sock = getattr(mail, "sock", None)
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+                logger.warning(
+                    "IMAP logout завершился ошибкой: %s", _safe_error(error, config)
+                )
+            except Exception as error:
+                logger.warning(
+                    "IMAP logout завершился ошибкой: %s", _safe_error(error, config)
+                )

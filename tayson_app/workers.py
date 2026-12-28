@@ -51,6 +51,13 @@ async def email_worker(application: Application, config: Config) -> None:
             delay = interval
         except asyncio.CancelledError:
             raise
+        except TimeoutError as error:
+            logger.warning(
+                "Таймаут фоновой проверки почты; проверка повторится в следующем цикле: %s",
+                _safe_error(error, config),
+            )
+            failures += 1
+            delay = min(interval, 30 * (2 ** min(failures - 1, 5)))
         except Exception as error:
             logger.error("Ошибка фоновой проверки почты: %s", _safe_error(error, config))
             failures += 1
@@ -119,4 +126,3 @@ async def _stop_background_workers(application: Application) -> None:
         task.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
-

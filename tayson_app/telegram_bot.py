@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
+import math
 import uuid
 from datetime import date, datetime, time, timedelta
 from typing import Any
@@ -11,6 +13,7 @@ from telegram import (
     BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
     ReplyKeyboardMarkup,
     Update,
 )
@@ -28,6 +31,8 @@ from .logging_utils import logger, _safe_error
 from .calendar_service import CalendarEvent
 from .location_service import LocationResult, LocationService
 from .mail import create_gemini_client
+from .find_service import FindResult, FindService
+from .places_service import PlaceCandidate, PlacesService
 from .scheduling import (
     EVENT_TYPES,
     EVENT_TYPE_INPUTS,
@@ -60,11 +65,17 @@ from .workers import _start_background_workers, _stop_background_workers
 SCHEDULE_PROMPT_BUTTON = "🧠 По описанию"
 SCHEDULE_MANUAL_BUTTON = "✍️ Вручную"
 DELETE_EVENT_BUTTON = "🗑 Удалить событие"
+FIND_BUTTON = "Find"
+FIND_LOCATION_BUTTON = "Отправить локацию"
+FIND_MANUAL_BUTTON = "Ввести вручную"
 
 
 def _schedule_method_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [[SCHEDULE_PROMPT_BUTTON, SCHEDULE_MANUAL_BUTTON], [DELETE_EVENT_BUTTON]],
+        [
+            [SCHEDULE_PROMPT_BUTTON, SCHEDULE_MANUAL_BUTTON],
+            [DELETE_EVENT_BUTTON, FIND_BUTTON],
+        ],
         resize_keyboard=True,
         is_persistent=True,
         input_field_placeholder="Выберите действие",
@@ -125,6 +136,20 @@ def _clear_delete_flow(context: ContextTypes.DEFAULT_TYPE) -> None:
         flows.pop("delete", None)
         if not flows:
             context.user_data.pop("flows", None)
+
+
+def _clear_find_flow(context: ContextTypes.DEFAULT_TYPE) -> None:
+    flows = context.user_data.get("flows")
+    if isinstance(flows, dict):
+        flows.pop("find", None)
+        if not flows:
+            context.user_data.pop("flows", None)
+
+
+def _find_flow(context: ContextTypes.DEFAULT_TYPE) -> dict[str, object] | None:
+    flows = context.user_data.get("flows")
+    flow = flows.get("find") if isinstance(flows, dict) else None
+    return flow if isinstance(flow, dict) and flow.get("flow") == "find" else None
 
 
 def _store_delete_events(
@@ -236,13 +261,318 @@ async def _ignore_location_message(
     if not _authorized_private_chat(update, context.application.bot_data["config"]):
         return
     message = update.effective_message
-    if message and message.location:
-        logger.debug("Получена Telegram-геометка; обработка пока не включена")
+    if message is None or message.location is None:
+        return
+    flow = _find_flow(context)
+    if flow is None or flow.get("stage") != "choice":
+        return
+    logger.info("Получена геопозиция Telegram")
+    places: PlacesService | None = context.application.bot_data.get("places_service")
+    if places is None:
+        return
+    if not places.config.api_key:
+        await message.reply_text(
+            "Поиск мест пока не настроен: добавьте GOOGLE_MAPS_API_KEY и включите Places API (New).",
+            reply_markup=_schedule_method_keyboard(),
+        )
+        return
+    try:
+        lat = float(message.location.latitude)
+        lng = float(message.location.longitude)
+    except (TypeError, ValueError, AttributeError):
+        await message.reply_text("Не удалось прочитать координаты. Попробуйте отправить геопозицию ещё раз.")
+        return
+    if not (
+        math.isfinite(lat)
+        and math.isfinite(lng)
+        and -90 <= lat <= 90
+        and -180 <= lng <= 180
+    ):
+        await message.reply_text("Получена некорректная геопозиция. Попробуйте ещё раз.")
+        return
+    accuracy_value = getattr(message.location, "horizontal_accuracy", None)
+    try:
+        accuracy = float(accuracy_value) if accuracy_value is not None else None
+    except (TypeError, ValueError):
+        accuracy = None
+    if accuracy is not None and (not math.isfinite(accuracy) or accuracy < 0):
+        accuracy = None
+    flow.update({"lat": lat, "lng": lng, "accuracy": accuracy, "stage": "item"})
+    await _ask_find_item(message, accuracy)
+
+
+def _find_choice_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [
+                KeyboardButton(FIND_LOCATION_BUTTON, request_location=True),
+                FIND_MANUAL_BUTTON,
+            ]
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+        input_field_placeholder="Выберите способ",
+    )
+
+
+async def _ask_find_item(
+    message: Any, accuracy: float | None
+) -> None:
+    if accuracy is None:
+        prompt = (
+            "Локация получена. Что ищем поблизости? Напишите название товара или услуги "
+            "(например: отвертка)."
+        )
+    else:
+        prompt = (
+            f"Локация получена (±{accuracy:g} м). Что ищем поблизости? "
+            "Напишите название товара или услуги (например: отвертка)."
+        )
+    if accuracy is not None and accuracy > 500:
+        prompt += (
+            "\nДля более точного поиска включите «Точная геопозиция» в настройках iPhone: "
+            "Настройки → Конфиденциальность и безопасность → Службы геолокации → Telegram."
+        )
+    await message.reply_text(prompt, reply_markup=_find_cancel_keyboard())
+
+
+async def find_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized_private_chat(update, context.application.bot_data["config"]):
+        return
+    _clear_schedule_flow(context)
+    _clear_delete_flow(context)
+    _clear_find_flow(context)
+    places: PlacesService = context.application.bot_data["places_service"]
+    if not places.config.api_key:
+        if update.effective_message:
+            await update.effective_message.reply_text(
+                "Поиск мест пока не настроен: добавьте GOOGLE_MAPS_API_KEY и включите Places API (New).",
+                reply_markup=_schedule_method_keyboard(),
+            )
+        return
+    context.user_data.setdefault("flows", {})["find"] = {
+        "flow": "find",
+        "stage": "choice",
+        "created_at": datetime.now().timestamp(),
+    }
+    if update.effective_message:
+        await update.effective_message.reply_text(
+            "Как указать место для поиска?",
+            reply_markup=_find_choice_keyboard(),
+        )
+
+
+def _find_cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("Отмена", callback_data="find:cancel")]]
+    )
+
+
+def _distance_label(distance_m: float) -> str:
+    if distance_m < 1000:
+        return f"{round(distance_m):.0f} м"
+    return f"{distance_m / 1000:.1f} км"
+
+
+def _format_find_results(result: FindResult) -> str:
+    if not result.places:
+        return "Рядом подходящих мест не найдено."
+    sections: list[str] = []
+    role_labels = {
+        "nearest": "Ближайший",
+        "near_budget": "Самый бюджетный рядом",
+        "balanced": "Баланс (средний вариант)",
+        "city_budget": "Самый бюджетный по городу",
+    }
+    has_price = False
+    for index, ranked in enumerate(result.places[:4], start=1):
+        candidate: PlaceCandidate = ranked.candidate
+        name = html.escape(candidate.name)
+        address = html.escape(candidate.address)
+        distance = html.escape(_distance_label(candidate.distance_m))
+        comment = html.escape(ranked.comment)
+        uri = html.escape(candidate.google_maps_uri, quote=True)
+        role_label = html.escape(role_labels.get(ranked.role, "Подходящий вариант"))
+        distance_note = f"{distance} — по городу" if ranked.role == "city_budget" else distance
+        status_note = (
+            "\n   Временно закрыто — проверьте статус в Google Maps."
+            if candidate.business_status == "CLOSED_TEMPORARILY"
+            else ""
+        )
+        price_line = ""
+        if ranked.price_hint:
+            has_price = True
+            price_line = f"Цена: {html.escape(ranked.price_hint)}\n"
+        sections.append(
+            f'{index}. <b>{role_label}</b>: <b>{name}</b> — {distance_note}\n'
+            f"{address}{status_note}\n{price_line}{comment}\n"
+            f'<a href="{uri}">Открыть в Google Maps</a>'
+        )
+    if result.overall_note:
+        sections.append(html.escape(result.overall_note))
+    if result.general_note:
+        sections.append(html.escape(result.general_note))
+    if has_price:
+        sections.append(
+            "Цены приблизительные, по ценовому сегменту магазинов; наличие и точный "
+            "ценник проверяйте в магазине или по ссылке."
+        )
+    return "\n\n".join(sections)
+
+
+async def find_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized_private_chat(update, context.application.bot_data["config"]):
+        return
+    _clear_find_flow(context)
+    if update.effective_message:
+        await update.effective_message.reply_text(
+            "Telegram не прикрепляет геопозицию к текстовой команде. Нажмите Find "
+            "на клавиатуре, затем выберите отправку геопозиции или ввод адреса.",
+            reply_markup=_schedule_method_keyboard(),
+        )
+
+
+async def find_cancel_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    if not _authorized_private_chat(update, context.application.bot_data["config"]):
+        return
+    query = update.callback_query
+    if query is None:
+        return
+    await query.answer()
+    _clear_find_flow(context)
+    await query.edit_message_text("Поиск мест отменён.")
+
+
+async def find_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    if not _authorized_private_chat(update, context.application.bot_data["config"]):
+        return
+    flow = _find_flow(context)
+    message = update.effective_message
+    if flow is None or message is None or not message.text:
+        return
+    try:
+        created_at = float(flow.get("created_at", 0))
+    except (TypeError, ValueError):
+        created_at = 0
+    if datetime.now().timestamp() - created_at > 300:
+        _clear_find_flow(context)
+        await message.reply_text("Время ожидания истекло. Нажмите кнопку Find и начните поиск заново.")
+        return
+    item_text = message.text.strip()
+    stage = flow.get("stage")
+    if stage == "choice":
+        if item_text == FIND_MANUAL_BUTTON:
+            flow["stage"] = "address"
+            await message.reply_text(
+                "Введите адрес или название района/города (например: Zlicin).",
+                reply_markup=_find_cancel_keyboard(),
+            )
+        else:
+            await message.reply_text(
+                "Выберите «Отправить локацию» или «Ввести вручную».",
+                reply_markup=_find_choice_keyboard(),
+            )
+        return
+    if stage == "address":
+        maps: MapsConfig = context.application.bot_data["places_service"].config
+        if not maps.api_key:
+            _clear_find_flow(context)
+            await message.reply_text("Поиск адреса пока не настроен: отсутствует GOOGLE_MAPS_API_KEY.")
+            return
+        try:
+            location_result: LocationResult = await asyncio.to_thread(
+                context.application.bot_data["location_service"].resolve,
+                item_text,
+            )
+        except Exception as error:
+            logger.error("Не удалось определить адрес для /find: %s", _safe_error(error))
+            location_result = LocationResult(
+                item_text, None, None, None, None, "google_geocoding", "unavailable"
+            )
+        if (
+            location_result.status != "matched"
+            or location_result.lat is None
+            or location_result.lng is None
+            or not math.isfinite(location_result.lat)
+            or not math.isfinite(location_result.lng)
+            or not -90 <= location_result.lat <= 90
+            or not -180 <= location_result.lng <= 180
+        ):
+            await message.reply_text(
+                "Не удалось определить это место. Попробуйте другой адрес или название "
+                "района/города.",
+                reply_markup=_find_cancel_keyboard(),
+            )
+            return
+        flow.update({
+            "lat": location_result.lat,
+            "lng": location_result.lng,
+            "stage": "item",
+        })
+        await message.reply_text(
+            f"Место найдено: {location_result.formatted_address}. "
+            "Что ищем поблизости? Напишите название товара или услуги.",
+            reply_markup=_find_cancel_keyboard(),
+        )
+        return
+    if stage != "item":
+        _clear_find_flow(context)
+        await message.reply_text("Сценарий поиска истёк. Нажмите Find, чтобы начать заново.")
+        return
+    if not item_text:
+        await message.reply_text("Напишите, что найти поблизости.")
+        return
+    try:
+        lat, lng = float(flow["lat"]), float(flow["lng"])
+    except (KeyError, TypeError, ValueError):
+        _clear_find_flow(context)
+        await message.reply_text("Сессия поиска повреждена. Нажмите кнопку Find заново.")
+        return
+    config: Config = context.application.bot_data["config"]
+    client = context.application.bot_data.get("gemini_client")
+    if client is None:
+        try:
+            client = create_gemini_client(config)
+        except Exception as error:
+            logger.error("Не удалось создать Gemini-клиент для /find: %s", _safe_error(error, config))
+            _clear_find_flow(context)
+            await message.reply_text("Поиск сейчас недоступен. Попробуйте позже.")
+            return
+        context.application.bot_data["gemini_client"] = client
+    find_service = FindService(
+        context.application.bot_data["places_service"], client, config.gemini_model
+    )
+    try:
+        result = await asyncio.to_thread(find_service.find, item_text, lat, lng)
+    except Exception as error:
+        logger.error("Ошибка поиска мест: %s", _safe_error(error, config))
+        result = FindResult("unavailable")
+    finally:
+        _clear_find_flow(context)
+
+    messages = {
+        "disabled": "Поиск мест пока не настроен. Проверьте GOOGLE_MAPS_API_KEY и Places API (New).",
+        "daily_limit": "Дневной лимит поиска мест исчерпан. Попробуйте завтра.",
+        "unavailable": "Сервис поиска мест временно недоступен. Попробуйте позже.",
+        "planning_error": "Не удалось подготовить план поиска. Попробуйте позже.",
+        "not_found": "Рядом подходящих мест не найдено.",
+    }
+    if result.status == "clarification":
+        await message.reply_text(result.clarification_question)
+    elif result.status in messages:
+        await message.reply_text(messages[result.status])
+    else:
+        await message.reply_text(_format_find_results(result), parse_mode="HTML")
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized_private_chat(update, context.application.bot_data["config"]):
         return
+    _clear_find_flow(context)
     if update.effective_message:
         await update.effective_message.reply_text(
             "Привет! Используй /schedule, чтобы добавить событие, или /delete, чтобы удалить его. "
@@ -256,6 +586,7 @@ async def schedule_prompt_start(
 ) -> int:
     if not _authorized_private_chat(update, context.application.bot_data["config"]):
         return ConversationHandler.END
+    _clear_find_flow(context)
     _clear_schedule_flow(context)
     if update.effective_message:
         await update.effective_message.reply_text(
@@ -272,6 +603,7 @@ async def schedule_start(
 ) -> int:
     if not _authorized_private_chat(update, context.application.bot_data["config"]):
         return ConversationHandler.END
+    _clear_find_flow(context)
     arguments = getattr(context, "args", []) or []
     event_text = " ".join(arguments).strip()
     if event_text:
@@ -644,6 +976,7 @@ async def cancel_schedule(
     if not _authorized_private_chat(update, context.application.bot_data["config"]):
         return ConversationHandler.END
     was_delete = _delete_flow(context) is not None
+    _clear_find_flow(context)
     _clear_schedule_flow(context)
     _clear_delete_flow(context)
     if update.effective_message:
@@ -659,6 +992,7 @@ async def cancel_schedule_callback(
         return ConversationHandler.END
     query = update.callback_query
     await query.answer()
+    _clear_find_flow(context)
     _clear_schedule_flow(context)
     await query.edit_message_text("Ввод команды /schedule отменён.")
     return ConversationHandler.END
@@ -669,6 +1003,7 @@ async def delete_start(
 ) -> None:
     if not _authorized_private_chat(update, context.application.bot_data["config"]):
         return
+    _clear_find_flow(context)
     _clear_delete_flow(context)
     message = update.effective_message
     if message is None:
@@ -837,6 +1172,7 @@ async def _post_init(application: Application) -> None:
         await application.bot.set_my_commands([
             BotCommand("start", "Показать меню"),
             BotCommand("schedule", "Создать событие"),
+            BotCommand("find", "Найти места рядом"),
             BotCommand("delete", "Удалить событие"),
             BotCommand("cancel", "Отменить ввод"),
         ])
@@ -864,8 +1200,10 @@ def create_telegram_application(
     )
     application.bot_data["config"] = config
     application.bot_data["calendar_config"] = calendar_config
-    application.bot_data["location_service"] = LocationService(
-        maps_config or MapsConfig.from_environment()
+    maps = maps_config or MapsConfig.from_environment()
+    application.bot_data["location_service"] = LocationService(maps)
+    application.bot_data["places_service"] = PlacesService(
+        maps, calendar_config.timezone_name
     )
     application.add_handler(
         MessageHandler(filters.LOCATION, _ignore_location_message)
@@ -919,10 +1257,15 @@ def create_telegram_application(
         per_user=True,
     )
     application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CommandHandler("find", find_command))
+    application.add_handler(
+        MessageHandler(filters.Regex(f"^{FIND_BUTTON}$"), find_start)
+    )
     application.add_handler(
         MessageHandler(filters.Regex(f"^{DELETE_EVENT_BUTTON}$"), delete_menu_start)
     )
     application.add_handler(schedule_conversation)
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, find_text))
     application.add_handler(CommandHandler("delete", delete_start))
     application.add_handler(CallbackQueryHandler(delete_callback, pattern=r"^del:"))
     application.add_handler(
@@ -934,6 +1277,7 @@ def create_telegram_application(
         )
     )
     application.add_handler(CommandHandler("cancel", cancel_schedule))
+    application.add_handler(CallbackQueryHandler(find_cancel_callback, pattern=r"^find:cancel$"))
     return application
 
 
