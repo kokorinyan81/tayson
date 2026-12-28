@@ -19,7 +19,7 @@ from tayson_app.mail import (
     _message_from_fetch, _uid_values,
 )
 from tayson_app.calendar_service import (
-    CalendarClient, init_reminder_store, reminder_key, reminder_message,
+    CalendarClient, CalendarEvent, init_reminder_store, reminder_key, reminder_message,
     due_reminders, save_sent_reminder, was_reminder_sent,
 )
 from tayson_app.location_service import (
@@ -28,7 +28,8 @@ from tayson_app.location_service import (
 from tayson_app.scheduling import (
     EVENT_TYPES, EVENT_TYPE_INPUTS, SCHEDULE_JSON_FIELDS, schedule_parser_instruction,
     normalize_location, parse_schedule_response, analyze_schedule_text, schedule_usage_hint,
-    parse_scheduled_start,
+    parse_scheduled_start, DeleteQuerySpec, delete_parser_instruction,
+    parse_delete_response, analyze_delete_text, filter_events_for_delete,
 )
 from tayson_app.telegram_bot import (
     SCHEDULE_TITLE, SCHEDULE_DATE, SCHEDULE_TIME, SCHEDULE_TYPE, SCHEDULE_LOCATION,
@@ -38,7 +39,8 @@ from tayson_app.telegram_bot import (
     schedule_location_skip, schedule_confirm, cancel_schedule,
     cancel_schedule_callback, schedule_prompt_start, schedule_prompt_text,
     SCHEDULE_PROMPT, SCHEDULE_PROMPT_BUTTON, SCHEDULE_MANUAL_BUTTON,
-    create_telegram_application,
+    create_telegram_application, delete_start, delete_callback,
+    DELETE_EVENT_BUTTON,
 )
 from tayson_app.workers import (
     email_worker, calendar_reminder_worker, _start_background_workers,

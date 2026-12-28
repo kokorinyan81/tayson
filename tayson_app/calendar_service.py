@@ -4,6 +4,7 @@ import hashlib
 import sqlite3
 import threading
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,19 @@ from googleapiclient.errors import HttpError
 
 from .logging_utils import logger
 from .settings import CALENDAR_SCOPE, REMINDER_DB_PATH, REMINDER_OFFSETS, CalendarConfig
+
+
+@dataclass(frozen=True)
+class CalendarEvent:
+    event_id: str
+    summary: str
+    start: datetime | date
+    end: datetime | date | None
+    is_all_day: bool
+    location: str | None
+    description: str | None
+    is_recurring: bool
+
 
 class CalendarClient:
     def __init__(self, config: CalendarConfig) -> None:
@@ -85,6 +99,83 @@ class CalendarClient:
                 maxResults=2500,
             ).execute()
         return response.get("items", [])
+
+    def list_events_in_range(
+        self, time_min: datetime, time_max: datetime, max_results: int = 20
+    ) -> list[CalendarEvent]:
+        with self._lock:
+            response = self._get_service().events().list(
+                calendarId=self.config.calendar_id,
+                timeMin=time_min.isoformat(),
+                timeMax=time_max.isoformat(),
+                singleEvents=True,
+                orderBy="startTime",
+                maxResults=max_results,
+            ).execute()
+
+        zone = ZoneInfo(self.config.timezone_name)
+
+        def event_value(raw: dict[str, Any], all_day: bool) -> datetime | date | None:
+            if all_day:
+                value = raw.get("date")
+                return date.fromisoformat(value) if isinstance(value, str) else None
+            value = raw.get("dateTime")
+            if not isinstance(value, str):
+                return None
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=zone)
+            return parsed.astimezone(zone)
+
+        normalized: list[CalendarEvent] = []
+        for item in response.get("items", []):
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                logger.warning("Пропускаю событие Google Calendar без корректного ID")
+                continue
+            start_data = item.get("start")
+            end_data = item.get("end")
+            if not isinstance(start_data, dict):
+                logger.warning("Пропускаю событие Google Calendar без даты начала")
+                continue
+            is_all_day = isinstance(start_data.get("date"), str)
+            try:
+                start = event_value(start_data, is_all_day)
+                end = (
+                    event_value(end_data, is_all_day)
+                    if isinstance(end_data, dict)
+                    else None
+                )
+            except (TypeError, ValueError):
+                logger.warning("Пропускаю событие Google Calendar с некорректной датой")
+                continue
+            if start is None:
+                logger.warning("Пропускаю событие Google Calendar без корректной даты начала")
+                continue
+            location = item.get("location")
+            description = item.get("description")
+            normalized.append(CalendarEvent(
+                event_id=item["id"],
+                summary=item.get("summary") or "(без названия)",
+                start=start,
+                end=end,
+                is_all_day=is_all_day,
+                location=location.strip() if isinstance(location, str) and location.strip() else None,
+                description=description.strip() if isinstance(description, str) and description.strip() else None,
+                is_recurring=bool(item.get("recurringEventId")),
+            ))
+        return normalized
+
+    def delete_event(self, event_id: str) -> str:
+        with self._lock:
+            try:
+                self._get_service().events().delete(
+                    calendarId=self.config.calendar_id, eventId=event_id
+                ).execute()
+            except HttpError as error:
+                if getattr(error.resp, "status", None) in {404, 410}:
+                    return "already_deleted"
+                raise
+        return "deleted"
 
 def init_reminder_store(path: Path = REMINDER_DB_PATH) -> None:
     with closing(sqlite3.connect(path)) as connection, connection:

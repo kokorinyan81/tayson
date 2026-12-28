@@ -9,6 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from unittest.mock import AsyncMock, Mock, patch
 from requests import Timeout
+from googleapiclient.errors import HttpError
 
 import tayson_mail as app
 import tayson_app.mail as mail_service
@@ -277,6 +278,87 @@ class MailParsingTests(unittest.TestCase):
             maxResults=2500,
         )
 
+    def test_calendar_list_events_normalizes_timed_all_day_and_recurring_events(self) -> None:
+        config = app.CalendarConfig(
+            "client", "secret", "refresh", "primary", "Europe/Prague"
+        )
+        client = app.CalendarClient(config)
+        service = Mock()
+        request = Mock()
+        request.execute.return_value = {"items": [
+            {
+                "id": "timed",
+                "summary": "Встреча",
+                "start": {"dateTime": "2027-01-02T08:30:00Z"},
+                "end": {"dateTime": "2027-01-02T09:30:00Z"},
+                "location": " улица Пушкина ",
+                "description": "Описание",
+                "recurringEventId": "series",
+            },
+            {
+                "id": "all-day",
+                "start": {"date": "2027-01-03"},
+                "end": {"date": "2027-01-04"},
+            },
+        ]}
+        service.events.return_value.list.return_value = request
+        client._service = service
+
+        events = client.list_events_in_range(
+            datetime(2027, 1, 1, tzinfo=timezone.utc),
+            datetime(2027, 2, 1, tzinfo=timezone.utc),
+            15,
+        )
+
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0].event_id, "timed")
+        self.assertEqual(events[0].summary, "Встреча")
+        self.assertEqual(events[0].start.isoformat(), "2027-01-02T09:30:00+01:00")
+        self.assertEqual(events[0].end.isoformat(), "2027-01-02T10:30:00+01:00")
+        self.assertEqual(events[0].location, "улица Пушкина")
+        self.assertEqual(events[0].description, "Описание")
+        self.assertTrue(events[0].is_recurring)
+        self.assertFalse(events[0].is_all_day)
+        self.assertEqual(events[1].summary, "(без названия)")
+        self.assertEqual(events[1].start.isoformat(), "2027-01-03")
+        self.assertEqual(events[1].end.isoformat(), "2027-01-04")
+        self.assertTrue(events[1].is_all_day)
+        self.assertFalse(events[1].is_recurring)
+        service.events.return_value.list.assert_called_once_with(
+            calendarId="primary",
+            timeMin="2027-01-01T00:00:00+00:00",
+            timeMax="2027-02-01T00:00:00+00:00",
+            singleEvents=True,
+            orderBy="startTime",
+            maxResults=15,
+        )
+
+    def test_calendar_delete_event_deletes_specific_instance_and_handles_gone_events(self) -> None:
+        client = app.CalendarClient(
+            app.CalendarConfig("client", "secret", "refresh", "primary", "Europe/Prague")
+        )
+        service = Mock()
+        request = Mock()
+        service.events.return_value.delete.return_value = request
+        client._service = service
+
+        self.assertEqual(client.delete_event("instance-id"), "deleted")
+        service.events.return_value.delete.assert_called_once_with(
+            calendarId="primary", eventId="instance-id"
+        )
+        request.execute.assert_called_once()
+        for status in (404, 410):
+            with self.subTest(status=status):
+                service.events.return_value.delete.return_value.execute.side_effect = (
+                    HttpError(Mock(status=status), b"")
+                )
+                self.assertEqual(client.delete_event("already-gone"), "already_deleted")
+        service.events.return_value.delete.return_value.execute.side_effect = (
+            HttpError(Mock(status=500), b"")
+        )
+        with self.assertRaises(HttpError):
+            client.delete_event("server-error")
+
     def test_schedule_confirmation_creates_event_without_waiting_for_poll(self) -> None:
         zone = ZoneInfo("Europe/Prague")
         starts_at = datetime.now(zone) + timedelta(days=2)
@@ -332,6 +414,367 @@ class MailParsingTests(unittest.TestCase):
         update.effective_chat.id = 123
         update.effective_chat.type = "group"
         self.assertFalse(app._authorized_private_chat(update, make_config()))
+
+
+class DeleteFlowTests(unittest.TestCase):
+    def _context(
+        self, args: list[str] | None = None, payload: dict[str, object] | None = None
+    ) -> tuple[Mock, Mock, Mock, Mock]:
+        config = make_config()
+        calendar_config = app.CalendarConfig(
+            "id", "secret", "refresh", "primary", "Europe/Prague"
+        )
+        gemini = Mock()
+        if payload is not None:
+            gemini.models.generate_content.return_value.text = json.dumps(
+                payload, ensure_ascii=False
+            )
+        calendar_client = Mock()
+        context = Mock()
+        context.args = args or []
+        context.user_data = {}
+        context.application.bot_data = {
+            "config": config,
+            "calendar_config": calendar_config,
+            "gemini_client": gemini,
+            "calendar_client": calendar_client,
+            "location_service": Mock(),
+        }
+        update = Mock()
+        update.effective_chat.type = "private"
+        update.effective_chat.id = 123
+        update.effective_message.reply_text = AsyncMock()
+        return update, context, gemini, calendar_client
+
+    @staticmethod
+    def _delete_payload(**overrides: object) -> dict[str, object]:
+        result: dict[str, object] = {
+            "date_from": "2026-12-24",
+            "date_to": "2026-12-24",
+            "time_hint": None,
+            "keywords": ["встреч", "пушкин"],
+            "needs_clarification": False,
+            "clarification_question": "",
+        }
+        result.update(overrides)
+        return result
+
+    @staticmethod
+    def _event(
+        event_id: str = "event-id",
+        summary: str = "Встреча",
+        *,
+        start: datetime | None = None,
+        location: str | None = "улица Пушкина",
+        description: str | None = None,
+        all_day: bool = False,
+        recurring: bool = False,
+    ) -> app.CalendarEvent:
+        return app.CalendarEvent(
+            event_id,
+            summary,
+            start or datetime(2026, 12, 24, 14, 30, tzinfo=ZoneInfo("Europe/Prague")),
+            None,
+            all_day,
+            location,
+            description,
+            recurring,
+        )
+
+    @staticmethod
+    def _callback(update: Mock, data: str) -> Mock:
+        query = Mock()
+        query.data = data
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        update.callback_query = query
+        return query
+
+    def test_delete_without_text_skips_gemini_and_uses_compact_callbacks_before_confirmation(self) -> None:
+        now = datetime(2026, 12, 24, 3, 15, tzinfo=ZoneInfo("Europe/Prague"))
+        update, context, gemini, calendar_client = self._context()
+        event = self._event(event_id="x" * 120, recurring=True)
+        calendar_client.list_events_in_range.return_value = [event]
+
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            asyncio.run(telegram_bot.delete_start(update, context))
+
+        gemini.models.generate_content.assert_not_called()
+        calendar_client.list_events_in_range.assert_called_once_with(
+            now, now + timedelta(days=30), 15
+        )
+        markup = update.effective_message.reply_text.call_args.kwargs["reply_markup"]
+        callbacks = [
+            button.callback_data
+            for row in markup.inline_keyboard
+            for button in row
+        ]
+        self.assertTrue(all(len(data.encode("utf-8")) <= 64 for data in callbacks))
+        self.assertNotIn("x" * 20, " ".join(callbacks))
+        self.assertIn("del:p:", callbacks[0])
+
+        old_selection = callbacks[0]
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            asyncio.run(telegram_bot.delete_start(update, context))
+        current_markup = update.effective_message.reply_text.call_args.kwargs["reply_markup"]
+        current_selection = current_markup.inline_keyboard[0][0].callback_data
+        self.assertNotEqual(old_selection.split(":")[2], current_selection.split(":")[2])
+        stale = self._callback(update, old_selection)
+        asyncio.run(telegram_bot.delete_callback(update, context))
+        self.assertEqual(
+            stale.edit_message_text.await_args.args[0],
+            "Список устарел, отправьте /delete заново",
+        )
+
+        query = self._callback(update, current_selection)
+        asyncio.run(telegram_bot.delete_callback(update, context))
+        card = query.edit_message_text.call_args
+        self.assertIn("Это повторяющееся событие", card.args[0])
+        self.assertEqual(card.kwargs["reply_markup"].inline_keyboard[0][0].text, "Удалить")
+        calendar_client.delete_event.assert_not_called()
+
+        confirm_data = card.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        query = self._callback(update, confirm_data)
+        asyncio.run(telegram_bot.delete_callback(update, context))
+        calendar_client.delete_event.assert_called_once_with("x" * 120)
+        query.edit_message_text.assert_awaited_once_with("Событие удалено.")
+        self.assertNotIn("flows", context.user_data)
+
+        stale = self._callback(update, confirm_data)
+        asyncio.run(telegram_bot.delete_callback(update, context))
+        calendar_client.delete_event.assert_called_once()
+        self.assertEqual(
+            stale.edit_message_text.await_args.args[0],
+            "Список устарел, отправьте /delete заново",
+        )
+
+    def test_delete_text_prompt_excludes_calendar_and_finds_russian_word_forms(self) -> None:
+        now = datetime(2026, 12, 23, 12, 34, tzinfo=ZoneInfo("Europe/Prague"))
+        update, context, gemini, calendar_client = self._context(
+            ["удали", "встречу", "на", "Пушкина"],
+            self._delete_payload(),
+        )
+        matching = self._event(summary="Встреча", location="улица Пушкина")
+        calendar_client.list_events_in_range.return_value = [
+            matching,
+            self._event("other", summary="Обед", location="улица Пушкина"),
+        ]
+
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)), patch.object(
+            location_service.requests, "get"
+        ) as geocode:
+            asyncio.run(telegram_bot.delete_start(update, context))
+        geocode.assert_not_called()
+
+        gemini.models.generate_content.assert_called_once()
+        call = gemini.models.generate_content.call_args.kwargs
+        self.assertEqual(call["contents"], "удали встречу на Пушкина")
+        instruction = call["config"].system_instruction
+        self.assertIn("2026-12-23", instruction)
+        self.assertIn("среда", instruction)
+        self.assertIn("12:34", instruction)
+        self.assertIn("Europe/Prague", instruction)
+        self.assertIn("недоверенные данные", instruction)
+        self.assertNotIn("улица Пушкина", instruction)
+        self.assertNotIn("Обед", instruction)
+        calendar_client.delete_event.assert_not_called()
+        self.assertIn(
+            "Название: Встреча",
+            update.effective_message.reply_text.call_args.args[0],
+        )
+        self.assertIsNone(context.application.bot_data["location_service"].resolve.call_args)
+
+    def test_delete_text_multiple_and_zero_matches(self) -> None:
+        now = datetime(2026, 12, 23, 12, 34, tzinfo=ZoneInfo("Europe/Prague"))
+        update, context, _, calendar_client = self._context(
+            ["встречи"], self._delete_payload()
+        )
+        calendar_client.list_events_in_range.return_value = [
+            self._event("one"),
+            self._event("two", start=datetime(
+                2026, 12, 24, 16, 0, tzinfo=ZoneInfo("Europe/Prague")
+            )),
+        ]
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            asyncio.run(telegram_bot.delete_start(update, context))
+        markup = update.effective_message.reply_text.call_args.kwargs["reply_markup"]
+        self.assertEqual(len(markup.inline_keyboard), 3)
+        self.assertEqual(
+            [button.text for button in markup.inline_keyboard[-1]], ["Отмена"]
+        )
+
+        update, context, _, calendar_client = self._context(
+            ["встреча"], self._delete_payload()
+        )
+        calendar_client.list_events_in_range.return_value = [
+            self._event(summary="Экзамен", location=None)
+        ]
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            asyncio.run(telegram_bot.delete_start(update, context))
+        self.assertIn(
+            "не найдено",
+            update.effective_message.reply_text.call_args.args[0].lower(),
+        )
+        self.assertNotIn("delete", context.user_data.get("flows", {}))
+
+    def test_delete_without_events_reports_empty_calendar_without_gemini(self) -> None:
+        update, context, gemini, calendar_client = self._context()
+        calendar_client.list_events_in_range.return_value = []
+        asyncio.run(telegram_bot.delete_start(update, context))
+        gemini.models.generate_content.assert_not_called()
+        self.assertIn(
+            "Ближайших событий не найдено",
+            update.effective_message.reply_text.call_args.args[0],
+        )
+        self.assertNotIn("flows", context.user_data)
+
+    def test_delete_query_clarification_bad_json_and_gemini_error_are_safe(self) -> None:
+        now = datetime(2026, 12, 23, 12, 34, tzinfo=ZoneInfo("Europe/Prague"))
+        cases: list[tuple[object, str]] = [
+            (self._delete_payload(needs_clarification=True,
+                                  clarification_question="Что найти?"), "Что найти?"),
+            ("{broken", "не удалось разобрать запрос"),
+            (RuntimeError("Gemini unavailable"), "не удалось разобрать запрос"),
+        ]
+        for response, expected in cases:
+            with self.subTest(expected=expected):
+                update, context, gemini, calendar_client = self._context(["событие"])
+                if isinstance(response, dict):
+                    gemini.models.generate_content.return_value.text = json.dumps(
+                        response, ensure_ascii=False
+                    )
+                elif isinstance(response, str):
+                    gemini.models.generate_content.return_value.text = response
+                else:
+                    gemini.models.generate_content.side_effect = response
+                with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+                    asyncio.run(telegram_bot.delete_start(update, context))
+                self.assertIn(
+                    expected.lower(),
+                    update.effective_message.reply_text.call_args.args[0].lower(),
+                )
+                if expected != "Что найти?":
+                    self.assertIn(
+                        "/delete без текста",
+                        update.effective_message.reply_text.call_args.args[0],
+                    )
+                calendar_client.list_events_in_range.assert_not_called()
+
+    def test_delete_parser_validates_ranges_and_filter_uses_exact_time(self) -> None:
+        now = datetime(2026, 12, 23, 12, 34, tzinfo=ZoneInfo("Europe/Prague"))
+        parsed = scheduling.parse_delete_response(
+            json.dumps(self._delete_payload(
+                date_from=None, date_to=None, keywords=[" УДАЛИ ", " Встреч ", ""]
+            ), ensure_ascii=False),
+            now,
+            "Europe/Prague",
+        )
+        self.assertEqual(parsed.date_from.isoformat(), "2026-12-23")
+        self.assertEqual(parsed.date_to.isoformat(), "2027-03-23")
+        self.assertEqual(parsed.keywords, ("встреч",))
+        self.assertEqual(parsed.time_min, now)
+        self.assertEqual(parsed.time_max, now + timedelta(days=90))
+        with self.assertRaises(ValueError):
+            scheduling.parse_delete_response(
+                json.dumps(self._delete_payload(date_from="2026-12-25", date_to="2026-12-24")),
+                now,
+                "Europe/Prague",
+            )
+        with self.assertRaises(ValueError):
+            scheduling.parse_delete_response(
+                json.dumps(self._delete_payload(time_hint="25:00")),
+                now,
+                "Europe/Prague",
+            )
+        with self.assertRaises(ValueError):
+            scheduling.parse_delete_response(
+                json.dumps(self._delete_payload(
+                    date_from="2025-01-01", date_to="2026-12-24"
+                )),
+                now,
+                "Europe/Prague",
+            )
+
+        timed_spec = scheduling.parse_delete_response(
+            json.dumps(self._delete_payload(time_hint="14:30")),
+            now,
+            "Europe/Prague",
+        )
+        same_time = self._event("same", start=datetime(
+            2026, 12, 24, 13, 30, tzinfo=timezone.utc
+        ))
+        other_time = self._event("other", start=datetime(
+            2026, 12, 24, 15, 0, tzinfo=ZoneInfo("Europe/Prague")
+        ))
+        self.assertEqual(
+            [event.event_id for event in scheduling.filter_events_for_delete(
+                [other_time, same_time], timed_spec
+            )],
+            ["same"],
+        )
+        broad_spec = scheduling.parse_delete_response(
+            json.dumps(self._delete_payload(keywords=[])),
+            now,
+            "Europe/Prague",
+        )
+        self.assertEqual(
+            [event.event_id for event in scheduling.filter_events_for_delete(
+                [self._event("one"), self._event("two", summary="Другое событие")],
+                broad_spec,
+            )],
+            ["one", "two"],
+        )
+
+    def test_delete_cancel_button_command_quiet_hours_foreign_chat_and_bot_suffix(self) -> None:
+        now = datetime(2026, 12, 24, 3, 15, tzinfo=ZoneInfo("Europe/Prague"))
+        payload = self._delete_payload(date_from="2026-12-24", date_to="2026-12-24")
+        update, context, gemini, calendar_client = self._context(
+            ["завтра"], payload
+        )
+        calendar_client.list_events_in_range.return_value = [self._event()]
+        update.effective_message.text = "/delete@BotName завтра"
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            asyncio.run(telegram_bot.delete_start(update, context))
+        gemini.models.generate_content.assert_called_once()
+        self.assertIn("Название:", update.effective_message.reply_text.call_args.args[0])
+
+        flow = context.user_data["flows"]["delete"]
+        cancel_data = f"del:c:{flow['token']}"
+        query = self._callback(update, cancel_data)
+        asyncio.run(telegram_bot.delete_callback(update, context))
+        self.assertNotIn("flows", context.user_data)
+        self.assertIn("отменено", query.edit_message_text.await_args.args[0].lower())
+        calendar_client.delete_event.assert_not_called()
+
+        update, context, gemini, calendar_client = self._context()
+        update.effective_chat.id = 456
+        asyncio.run(telegram_bot.delete_start(update, context))
+        gemini.models.generate_content.assert_not_called()
+        calendar_client.list_events_in_range.assert_not_called()
+        update.effective_message.reply_text.assert_not_awaited()
+
+        update, context, _, calendar_client = self._context()
+        calendar_client.list_events_in_range.return_value = [self._event()]
+        context.user_data["flows"] = {
+            "delete": {"kind": "delete", "token": "oldtoken123", "events": [self._event()]}
+        }
+        with patch.object(telegram_bot, "datetime", frozen_clock(now)):
+            asyncio.run(telegram_bot.cancel_schedule(update, context))
+        self.assertNotIn("flows", context.user_data)
+        update.effective_message.reply_text.assert_awaited_once_with("Удаление отменено.")
+        calendar_client.delete_event.assert_not_called()
+
+    def test_menu_includes_delete_button_and_command(self) -> None:
+        update, context, _, _ = self._context()
+        asyncio.run(telegram_bot.start_command(update, context))
+        markup = update.effective_message.reply_text.call_args.kwargs["reply_markup"]
+        self.assertEqual(markup.keyboard[1][0].text, telegram_bot.DELETE_EVENT_BUTTON)
+        application = Mock()
+        application.bot.set_my_commands = AsyncMock()
+        with patch.object(telegram_bot, "_start_background_workers", new=AsyncMock()):
+            asyncio.run(telegram_bot._post_init(application))
+        commands = application.bot.set_my_commands.call_args.args[0]
+        self.assertIn("delete", [command.command for command in commands])
 
 
 class QuietHoursTests(unittest.TestCase):
@@ -1019,7 +1462,10 @@ class ScheduleTextTests(unittest.TestCase):
         markup = update.effective_message.reply_text.call_args.kwargs["reply_markup"]
         self.assertEqual(
             [[button.text for button in row] for row in markup.keyboard],
-            [[app.SCHEDULE_PROMPT_BUTTON, app.SCHEDULE_MANUAL_BUTTON]],
+            [
+                [app.SCHEDULE_PROMPT_BUTTON, app.SCHEDULE_MANUAL_BUTTON],
+                [app.DELETE_EVENT_BUTTON],
+            ],
         )
 
         update, context, _, _ = self._context([])

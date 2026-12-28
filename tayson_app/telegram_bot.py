@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from telegram import (
@@ -24,12 +25,15 @@ from telegram.ext import (
 )
 
 from .logging_utils import logger, _safe_error
+from .calendar_service import CalendarEvent
 from .location_service import LocationResult, LocationService
 from .mail import create_gemini_client
 from .scheduling import (
     EVENT_TYPES,
     EVENT_TYPE_INPUTS,
     analyze_schedule_text,
+    analyze_delete_text,
+    filter_events_for_delete,
     normalize_location,
     parse_scheduled_start,
     schedule_usage_hint,
@@ -55,14 +59,15 @@ from .workers import _start_background_workers, _stop_background_workers
 ) = range(7)
 SCHEDULE_PROMPT_BUTTON = "🧠 По описанию"
 SCHEDULE_MANUAL_BUTTON = "✍️ Вручную"
+DELETE_EVENT_BUTTON = "🗑 Удалить событие"
 
 
 def _schedule_method_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [[SCHEDULE_PROMPT_BUTTON, SCHEDULE_MANUAL_BUTTON]],
+        [[SCHEDULE_PROMPT_BUTTON, SCHEDULE_MANUAL_BUTTON], [DELETE_EVENT_BUTTON]],
         resize_keyboard=True,
         is_persistent=True,
-        input_field_placeholder="Выберите способ создания события",
+        input_field_placeholder="Выберите действие",
     )
 
 def _authorized_private_chat(update: Update, config: Config) -> bool:
@@ -106,6 +111,93 @@ def _clear_schedule_flow(context: ContextTypes.DEFAULT_TYPE) -> None:
         flows.pop("schedule", None)
         if not flows:
             context.user_data.pop("flows", None)
+
+
+def _delete_flow(context: ContextTypes.DEFAULT_TYPE) -> dict[str, object] | None:
+    flows = context.user_data.get("flows")
+    flow = flows.get("delete") if isinstance(flows, dict) else None
+    return flow if isinstance(flow, dict) else None
+
+
+def _clear_delete_flow(context: ContextTypes.DEFAULT_TYPE) -> None:
+    flows = context.user_data.get("flows")
+    if isinstance(flows, dict):
+        flows.pop("delete", None)
+        if not flows:
+            context.user_data.pop("flows", None)
+
+
+def _store_delete_events(
+    context: ContextTypes.DEFAULT_TYPE, events: list[CalendarEvent]
+) -> str:
+    token = uuid.uuid4().hex[:16]
+    flows = context.user_data.setdefault("flows", {})
+    flows["delete"] = {
+        "kind": "delete",
+        "token": token,
+        "events": events[:15],
+        "deleting": False,
+    }
+    return token
+
+
+def _delete_event_button_label(event: CalendarEvent) -> str:
+    if event.is_all_day:
+        when = event.start.strftime("%d.%m (весь день)")
+    else:
+        when = event.start.strftime("%d.%m %H:%M")
+    title = event.summary.replace("\n", " ").strip()
+    return f"{when} — {title}"[:64]
+
+
+def _delete_selection_keyboard(
+    events: list[CalendarEvent], token: str
+) -> InlineKeyboardMarkup:
+    buttons = [
+        [InlineKeyboardButton(
+            _delete_event_button_label(event),
+            callback_data=f"del:p:{token}:{index}",
+        )]
+        for index, event in enumerate(events[:15])
+    ]
+    buttons.append([InlineKeyboardButton("Отмена", callback_data="del:c:" + token)])
+    return InlineKeyboardMarkup(buttons)
+
+
+def _delete_confirmation(event: CalendarEvent, timezone_name: str) -> str:
+    if event.is_all_day:
+        when = f"{event.start:%d.%m.%Y} (весь день)"
+    else:
+        when = f"{event.start:%d.%m.%Y %H:%M} ({timezone_name})"
+    text = f"Удалить событие?\nНазвание: {event.summary}\nДата и время: {when}"
+    if event.location:
+        text += f"\nМесто: {event.location}"
+    if event.is_recurring:
+        text += "\nЭто повторяющееся событие — будет удалена только эта запись."
+    return text
+
+
+def _delete_confirmation_keyboard(token: str, index: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("Удалить", callback_data=f"del:y:{token}:{index}"),
+        InlineKeyboardButton("Отмена", callback_data=f"del:c:{token}"),
+    ]])
+
+
+async def _delete_confirmation_callback(
+    query: Any,
+    flow: dict[str, object],
+    index: int,
+    timezone_name: str,
+) -> None:
+    events = flow.get("events")
+    if not isinstance(events, list) or not 0 <= index < len(events):
+        raise ValueError("Некорректный индекс события удаления")
+    event = events[index]
+    await query.edit_message_text(
+        _delete_confirmation(event, timezone_name),
+        reply_markup=_delete_confirmation_keyboard(str(flow["token"]), index),
+    )
 
 
 def _location_prompt_keyboard() -> InlineKeyboardMarkup:
@@ -153,8 +245,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     if update.effective_message:
         await update.effective_message.reply_text(
-            "Привет! Используй /schedule, чтобы добавить событие в Google Calendar. "
-            "Выбери способ кнопками ниже. В любой момент ввод можно отменить командой /cancel.",
+            "Привет! Используй /schedule, чтобы добавить событие, или /delete, чтобы удалить его. "
+            "Выбери действие кнопками ниже. В любой момент ввод можно отменить командой /cancel.",
             reply_markup=_schedule_method_keyboard(),
         )
 
@@ -551,9 +643,12 @@ async def cancel_schedule(
 ) -> int:
     if not _authorized_private_chat(update, context.application.bot_data["config"]):
         return ConversationHandler.END
+    was_delete = _delete_flow(context) is not None
     _clear_schedule_flow(context)
+    _clear_delete_flow(context)
     if update.effective_message:
-        await update.effective_message.reply_text("Ввод команды /schedule отменён.")
+        message = "Удаление отменено." if was_delete else "Ввод команды /schedule отменён."
+        await update.effective_message.reply_text(message)
     return ConversationHandler.END
 
 
@@ -569,11 +664,180 @@ async def cancel_schedule_callback(
     return ConversationHandler.END
 
 
+async def delete_start(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    if not _authorized_private_chat(update, context.application.bot_data["config"]):
+        return
+    _clear_delete_flow(context)
+    message = update.effective_message
+    if message is None:
+        return
+    arguments = getattr(context, "args", []) or []
+    query_text = " ".join(arguments).strip()
+    calendar_config: CalendarConfig = context.application.bot_data["calendar_config"]
+    zone = ZoneInfo(calendar_config.timezone_name)
+    now = datetime.now(zone)
+    client = context.application.bot_data["calendar_client"]
+
+    if not query_text:
+        try:
+            events = await asyncio.to_thread(
+                client.list_events_in_range,
+                now,
+                now + timedelta(days=30),
+                15,
+            )
+        except Exception as error:
+            logger.error("Не удалось загрузить события для /delete: %s", _safe_error(error))
+            await message.reply_text("Не удалось загрузить события календаря. Попробуйте позже.")
+            return
+        events = events[:15]
+        if not events:
+            await message.reply_text("Ближайших событий не найдено.")
+            return
+        token = _store_delete_events(context, events)
+        await message.reply_text(
+            "Выберите событие для удаления. Можно также отправить /delete <текст> для поиска.",
+            reply_markup=_delete_selection_keyboard(events, token),
+        )
+        return
+
+    config: Config = context.application.bot_data["config"]
+    try:
+        gemini = context.application.bot_data.get("gemini_client")
+        if gemini is None:
+            gemini = create_gemini_client(config)
+            context.application.bot_data["gemini_client"] = gemini
+        query_spec = await asyncio.to_thread(
+            analyze_delete_text,
+            gemini,
+            config.gemini_model,
+            query_text,
+            now,
+            calendar_config.timezone_name,
+        )
+    except Exception as error:
+        logger.error("Не удалось разобрать запрос /delete через Gemini: %s", _safe_error(error, config))
+        await message.reply_text(
+            "Не удалось разобрать запрос. Уточните текст или используйте /delete без текста."
+        )
+        return
+    if query_spec.needs_clarification:
+        question = query_spec.clarification_question or "Уточните, какое событие нужно найти."
+        await message.reply_text(
+            f"{question}\nУточните текст или используйте /delete без текста."
+        )
+        return
+
+    try:
+        events = await asyncio.to_thread(
+            client.list_events_in_range,
+            query_spec.time_min,
+            query_spec.time_max,
+            2500,
+        )
+        matches = filter_events_for_delete(events, query_spec)[:15]
+    except Exception as error:
+        logger.error("Не удалось найти события для /delete: %s", _safe_error(error, config))
+        await message.reply_text("Не удалось загрузить события календаря. Попробуйте позже.")
+        return
+    if not matches:
+        await message.reply_text(
+            "Подходящих событий не найдено. Попробуйте уточнить запрос или отправьте /delete без текста."
+        )
+        return
+
+    token = _store_delete_events(context, matches)
+    if len(matches) == 1:
+        await message.reply_text(
+            _delete_confirmation(matches[0], calendar_config.timezone_name),
+            reply_markup=_delete_confirmation_keyboard(token, 0),
+        )
+    else:
+        await message.reply_text(
+            "Найдено несколько событий. Выберите нужное:",
+            reply_markup=_delete_selection_keyboard(matches, token),
+        )
+
+
+async def delete_menu_start(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    await delete_start(update, context)
+
+
+async def delete_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    if not _authorized_private_chat(update, context.application.bot_data["config"]):
+        return
+    query = update.callback_query
+    if query is None:
+        return
+    await query.answer()
+    parts = (query.data or "").split(":")
+    flow = _delete_flow(context)
+    token = str(flow.get("token")) if flow else ""
+    if flow is None or len(parts) < 3 or parts[2] != token:
+        await query.edit_message_text("Список устарел, отправьте /delete заново")
+        return
+
+    if parts[1] == "c":
+        _clear_delete_flow(context)
+        await query.edit_message_text("Удаление отменено.")
+        return
+
+    if len(parts) != 4 or parts[1] not in {"p", "y"}:
+        await query.edit_message_text("Список устарел, отправьте /delete заново")
+        return
+    try:
+        index = int(parts[3])
+        events = flow.get("events")
+        if not isinstance(events, list) or not 0 <= index < len(events):
+            raise ValueError
+    except ValueError:
+        await query.edit_message_text("Список устарел, отправьте /delete заново")
+        return
+
+    calendar_config: CalendarConfig = context.application.bot_data["calendar_config"]
+    if parts[1] == "p":
+        await _delete_confirmation_callback(
+            query, flow, index, calendar_config.timezone_name
+        )
+        return
+
+    if flow.get("deleting"):
+        await query.edit_message_text("Удаление уже выполняется.")
+        return
+    flow["deleting"] = True
+    event: CalendarEvent = events[index]
+    try:
+        status = await asyncio.to_thread(
+            context.application.bot_data["calendar_client"].delete_event,
+            event.event_id,
+        )
+    except Exception as error:
+        flow["deleting"] = False
+        logger.error("Не удалось удалить событие Google Calendar: %s", _safe_error(error))
+        await query.edit_message_text(
+            "Не удалось удалить событие. Попробуйте ещё раз или отмените действие.",
+            reply_markup=_delete_confirmation_keyboard(token, index),
+        )
+        return
+    _clear_delete_flow(context)
+    if status == "already_deleted":
+        await query.edit_message_text("Событие уже было удалено ранее.")
+    else:
+        await query.edit_message_text("Событие удалено.")
+
+
 async def _post_init(application: Application) -> None:
     try:
         await application.bot.set_my_commands([
             BotCommand("start", "Показать меню"),
             BotCommand("schedule", "Создать событие"),
+            BotCommand("delete", "Удалить событие"),
             BotCommand("cancel", "Отменить ввод"),
         ])
     except Exception as error:
@@ -655,7 +919,12 @@ def create_telegram_application(
         per_user=True,
     )
     application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(
+        MessageHandler(filters.Regex(f"^{DELETE_EVENT_BUTTON}$"), delete_menu_start)
+    )
     application.add_handler(schedule_conversation)
+    application.add_handler(CommandHandler("delete", delete_start))
+    application.add_handler(CallbackQueryHandler(delete_callback, pattern=r"^del:"))
     application.add_handler(
         MessageHandler(
             filters.TEXT & filters.Regex(
